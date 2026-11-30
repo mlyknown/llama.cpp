@@ -782,6 +782,39 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_Q3_R] = {
+        .type_name                = "q3_R",
+        .blck_size                = QK_R,
+        .type_size                = sizeof(block_q3_R),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q3_R,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q3_R_ref,
+    },
+    [GGML_TYPE_Q4_R] = {
+        .type_name                = "q4_R",
+        .blck_size                = QK_R,
+        .type_size                = sizeof(block_q4_R),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q4_R,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_R_ref,
+    },
+    [GGML_TYPE_Q5_R] = {
+        .type_name                = "q5_R",
+        .blck_size                = QK_R,
+        .type_size                = sizeof(block_q5_R),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q5_R,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q5_R_ref,
+    },
+    [GGML_TYPE_Q6_R] = {
+        .type_name                = "q6_R",
+        .blck_size                = QK_R,
+        .type_size                = sizeof(block_q6_R),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q6_R,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q6_R_ref,
+    },
+
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -8292,6 +8325,19 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_NVFP4:   result = quantize_nvfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q3_R:
+        case GGML_TYPE_Q4_R:
+        case GGML_TYPE_Q5_R:
+        case GGML_TYPE_Q6_R: {
+            // the reference quantizers handle one row at a time
+            for (int64_t row = 0; row < nrows; row++) {
+                ggml_from_float_t quantize_row_ref = type_traits[type].from_float_ref;
+                quantize_row_ref(src + start + row * n_per_row,
+                    (char *)dst + (start_row + row) * row_size,
+                    n_per_row);
+            }
+            result = nrows * row_size;
+        } break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

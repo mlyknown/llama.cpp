@@ -3174,6 +3174,11 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_K_S:
         case LLAMA_FTYPE_MOSTLY_Q5_K_M:  return GGML_TYPE_Q5_K;
         case LLAMA_FTYPE_MOSTLY_Q6_K:    return GGML_TYPE_Q6_K;
+        // R-quants
+        case LLAMA_FTYPE_MOSTLY_Q3_R:    return GGML_TYPE_Q3_R;
+        case LLAMA_FTYPE_MOSTLY_Q4_R:    return GGML_TYPE_Q4_R;
+        case LLAMA_FTYPE_MOSTLY_Q5_R:    return GGML_TYPE_Q5_R;
+        case LLAMA_FTYPE_MOSTLY_Q6_R:    return GGML_TYPE_Q6_R;
         // Ternary quants
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;

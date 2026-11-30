@@ -58,6 +58,10 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_K_S:    name = LLAMA_FTYPE_PREFIX "Q5_K - Small"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_K_M:    name = LLAMA_FTYPE_PREFIX "Q5_K - Medium"; break;
         case LLAMA_FTYPE_MOSTLY_Q6_K:      name = LLAMA_FTYPE_PREFIX "Q6_K"; break;
+        case LLAMA_FTYPE_MOSTLY_Q3_R:     name = LLAMA_FTYPE_PREFIX "Q3_R - 3.5625 bpw"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_R:     name = LLAMA_FTYPE_PREFIX "Q4_R - 4.5625 bpw"; break;
+        case LLAMA_FTYPE_MOSTLY_Q5_R:     name = LLAMA_FTYPE_PREFIX "Q5_R - 5.5625 bpw"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_R:     name = LLAMA_FTYPE_PREFIX "Q6_R - 6.5625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_TQ1_0:     name = LLAMA_FTYPE_PREFIX "TQ1_0 - 1.69 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:     name = LLAMA_FTYPE_PREFIX "TQ2_0 - 2.06 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
@@ -866,6 +870,10 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_NVFP4:   ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
+            case GGML_TYPE_Q3_R:    ftype = LLAMA_FTYPE_MOSTLY_Q3_R;    break;
+            case GGML_TYPE_Q4_R:    ftype = LLAMA_FTYPE_MOSTLY_Q4_R;    break;
+            case GGML_TYPE_Q5_R:    ftype = LLAMA_FTYPE_MOSTLY_Q5_R;    break;
+            case GGML_TYPE_Q6_R:    ftype = LLAMA_FTYPE_MOSTLY_Q6_R;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
             default:
                 {

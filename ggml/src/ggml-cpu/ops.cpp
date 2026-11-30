@@ -5020,6 +5020,10 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_Q3_R:
+        case GGML_TYPE_Q4_R:
+        case GGML_TYPE_Q5_R:
+        case GGML_TYPE_Q6_R:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5586,6 +5590,10 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q3_R:
+        case GGML_TYPE_Q4_R:
+        case GGML_TYPE_Q5_R:
+        case GGML_TYPE_Q6_R:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;

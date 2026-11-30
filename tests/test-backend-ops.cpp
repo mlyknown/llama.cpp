@@ -12016,6 +12016,7 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
+    GGML_TYPE_Q3_R, GGML_TYPE_Q4_R, GGML_TYPE_Q5_R, GGML_TYPE_Q6_R,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_IQ2_XXS
@@ -13766,6 +13767,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
 #if 1
+    // Qx_R: embedding lookup and quantize/dequantize roundtrip
+    for (ggml_type type : {GGML_TYPE_Q3_R, GGML_TYPE_Q4_R, GGML_TYPE_Q5_R, GGML_TYPE_Q6_R}) {
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v));
+            }
+        }
+        test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, type, { 256, 2, 2, 2 }));
+        test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, type, { 256, 2, 3, 4 }));
+        test_cases.emplace_back(new test_cpy(type, type, { 256, 2, 3, 4 }));
+    }
+
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
             std::vector<int> ks = { 256 };

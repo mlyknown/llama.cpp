@@ -6405,3 +6405,529 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #endif
 }
+
+#if defined(__AVX2__) || defined(__AVX512F__)
+#define R_MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
+
+// 16 payload bytes -> one byte per value in natural order
+static inline __m256i r_nibbles_natural(const uint8_t * ptr) {
+    const __m128i w  = _mm_loadu_si128((const __m128i *) ptr);
+    const __m128i lo = _mm_and_si128(w, _mm_set1_epi8(0xF));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(w, 4), _mm_set1_epi8(0xF));
+    return R_MM256_SET_M128I(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+}
+
+// 8 bytes, two bits per value, four values per byte -> 32 payload bytes, natural value order
+static inline __m256i r_twobits_natural(const uint8_t * ptr) {
+    const __m128i v  = _mm_loadl_epi64((const __m128i *) ptr);
+    const __m128i f0 = _mm_and_si128(v, _mm_set1_epi8(3));
+    const __m128i f1 = _mm_and_si128(_mm_srli_epi16(v, 2), _mm_set1_epi8(3));
+    const __m128i f2 = _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi8(3));
+    const __m128i f3 = _mm_and_si128(_mm_srli_epi16(v, 6), _mm_set1_epi8(3));
+    const __m128i a12 = _mm_unpacklo_epi8(f0, f1);
+    const __m128i b12 = _mm_unpacklo_epi8(f2, f3);
+    return R_MM256_SET_M128I(_mm_unpackhi_epi16(a12, b12), _mm_unpacklo_epi16(a12, b12));
+}
+
+// 4 bytes -> 32 bytes, one per bit, natural value order
+static inline __m256i r_bytes_from_bits_32(const uint8_t * x) {
+    uint32_t x32;
+    memcpy(&x32, x, sizeof(uint32_t));
+    const __m256i shuf_mask = _mm256_set_epi64x(
+            0x0303030303030303, 0x0202020202020202,
+            0x0101010101010101, 0x0000000000000000);
+    __m256i bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(x32), shuf_mask);
+    const __m256i bit_mask = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe);
+    bytes = _mm256_or_si256(bytes, bit_mask);
+    return _mm256_cmpeq_epi8(bytes, _mm256_set1_epi64x(-1));
+}
+
+// window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
+static const uint8_t r_step_lut[16] = {2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 7, 7, 8};
+static const uint8_t r_off_lut_3[16] = {7, 14, 7, 14, 21, 7, 21, 14, 28, 7, 28, 14, 21, 28, 21, 28};
+static const uint8_t r_off_lut_4[16] = {15, 30, 15, 30, 45, 15, 45, 30, 60, 15, 60, 30, 45, 60, 45, 60};
+static const uint8_t r_off_lut_5[16] = {31, 62, 31, 62, 93, 31, 93, 62, 124, 31, 124, 62, 93, 124, 93, 124};
+static const uint8_t r_off_lut_6[16] = {63, 126, 63, 126, 189, 63, 189, 126, 252, 63, 252, 126, 189, 252, 189, 252};
+
+// decode the 16 window codes of one row into per-subblock step/offset bytes
+static inline void r_window_decode(const uint8_t * window, const uint8_t * off_lut, __m128i & st16, __m128i & of16) {
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    const __m128i w8  = _mm_loadl_epi64((const __m128i *) window);
+    const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+    st16 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) r_step_lut), w16);
+    of16 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) off_lut), w16);
+}
+
+// subblock step/offset select for decoding: 8 values per subblock, pairs of subblocks per 16 lanes
+static const __m128i r_decsel[8] = {
+    _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+    _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
+    _mm_setr_epi8(4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5),
+    _mm_setr_epi8(6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7),
+    _mm_setr_epi8(8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9),
+    _mm_setr_epi8(10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11),
+    _mm_setr_epi8(12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13),
+    _mm_setr_epi8(14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15),
+};
+
+
+// per-type tile access: window offset LUT and payload bytes for one weight row of one 32-value chunk
+struct r_q3_R {
+    using tile = block_q3_R_4;
+    static constexpr const uint8_t * off_lut = r_off_lut_3;
+    static __m256i payload(const tile * b, int l, int j, int c2) {
+        const __m256i h2 = r_twobits_natural(b[l].q2[j] + 8 * c2);
+        const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].q1[j] + 4 * c2), _mm256_set1_epi8(1));
+        return _mm256_or_si256(h2, _mm256_slli_epi16(b1, 2));
+    }    static constexpr int wbytes = 1;
+    // decode one weight row of one block into biased payload bytes: q * step + (64 - off)
+    static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
+        for (int c2 = 0; c2 < 4; c2++) {
+            const __m256i q = payload(b, l, j, c2);
+            const __m128i qlo = _mm256_castsi256_si128(q);
+            const __m128i qhi = _mm256_extracti128_si256(q, 1);
+            const __m128i stlo = _mm_shuffle_epi8(st16, r_decsel[c2*2]);
+            const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
+            const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
+            const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
+            const __m256i d0 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(oflo)));
+            const __m256i d1 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(ofhi)));
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(d0, d1), 0xD8);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
+        }
+    }
+
+};
+
+struct r_q4_R {
+    using tile = block_q4_R_4;
+    static constexpr const uint8_t * off_lut = r_off_lut_4;
+    static __m256i payload(const tile * b, int l, int j, int c2) {
+        return r_nibbles_natural(b[l].qs[j] + 16 * c2);
+    }    static constexpr int wbytes = 1;
+    // decode one weight row of one block into biased payload bytes: q * step + (64 - off)
+    static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
+        for (int c2 = 0; c2 < 4; c2++) {
+            const __m256i q = payload(b, l, j, c2);
+            const __m128i qlo = _mm256_castsi256_si128(q);
+            const __m128i qhi = _mm256_extracti128_si256(q, 1);
+            const __m128i stlo = _mm_shuffle_epi8(st16, r_decsel[c2*2]);
+            const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
+            const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
+            const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
+            const __m256i d0 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(oflo)));
+            const __m256i d1 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(ofhi)));
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(d0, d1), 0xD8);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
+        }
+    }
+
+};
+
+struct r_q5_R {
+    using tile = block_q5_R_4;
+    static constexpr const uint8_t * off_lut = r_off_lut_5;
+    static __m256i payload(const tile * b, int l, int j, int c2) {
+        const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].qh[j] + 4 * c2), _mm256_set1_epi8(1));
+        return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(b1, 4));
+    }    static constexpr int wbytes = 2;
+    // decode one weight row of one block into signed 16-bit payload words: q * step - off
+    static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
+        for (int c2 = 0; c2 < 4; c2++) {
+            const __m256i q = payload(b, l, j, c2);
+            const __m128i qlo = _mm256_castsi256_si128(q);
+            const __m128i qhi = _mm256_extracti128_si256(q, 1);
+            const __m128i stlo = _mm_shuffle_epi8(st16, r_decsel[c2*2]);
+            const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
+            const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
+            const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
+            const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_cvtepu8_epi16(oflo));
+            const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_cvtepu8_epi16(ofhi));
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64), d0);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64 + 32), d1);
+        }
+    }
+
+};
+
+struct r_q6_R {
+    using tile = block_q6_R_4;
+    static constexpr const uint8_t * off_lut = r_off_lut_6;
+    static __m256i payload(const tile * b, int l, int j, int c2) {
+        const __m256i h2 = r_twobits_natural(b[l].qh[j] + 8 * c2);
+        return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(h2, 4));
+    }    static constexpr int wbytes = 2;
+    // decode one weight row of one block into signed 16-bit payload words: q * step - off
+    static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
+        for (int c2 = 0; c2 < 4; c2++) {
+            const __m256i q = payload(b, l, j, c2);
+            const __m128i qlo = _mm256_castsi256_si128(q);
+            const __m128i qhi = _mm256_extracti128_si256(q, 1);
+            const __m128i stlo = _mm_shuffle_epi8(st16, r_decsel[c2*2]);
+            const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
+            const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
+            const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
+            const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_cvtepu8_epi16(oflo));
+            const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_cvtepu8_epi16(ofhi));
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64), d0);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64 + 32), d1);
+        }
+    }
+
+};
+
+// per-subblock dots of one 32-value chunk: the 4 lanes hold the 8-value subblock sums
+static inline __m128i r_subblock_dots(const __m256i & payload, const __m256i & act, const __m256i & ones16) {
+    const __m256i p16  = _mm256_maddubs_epi16(payload, act);
+    const __m256i dots = _mm256_madd_epi16(p16, ones16);
+    return _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+}
+
+// per-subblock activation sums of one 32-value chunk, same lane order as r_subblock_dots
+static inline __m128i r_subblock_sums(const __m256i & act, const __m256i & ones8, const __m256i & ones16) {
+    const __m256i s16  = _mm256_maddubs_epi16(ones8, act);
+    const __m256i sums = _mm256_madd_epi16(s16, ones16);
+    return _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+}
+
+// apply step/offset to all 16 subblocks of one block at once, reduce to per-chunk partials
+// dlo/dhi and slo/shi hold the 16 subblock dots and activation sums, chunks 0..3 in lane pairs
+// the two hadd passes leave the chunk partials in the lane order {0, 2, 1, 3}
+static inline __m128i r_chunk_partials(const __m256i & dlo, const __m256i & dhi, const __m256i & slo, const __m256i & shi,
+                                      const __m256i & st32lo, const __m256i & st32hi, const __m256i & of32lo, const __m256i & of32hi) {
+    const __m256i tlo = _mm256_sub_epi32(_mm256_mullo_epi32(dlo, st32lo), _mm256_mullo_epi32(slo, of32lo));
+    const __m256i thi = _mm256_sub_epi32(_mm256_mullo_epi32(dhi, st32hi), _mm256_mullo_epi32(shi, of32hi));
+    const __m256i h1  = _mm256_hadd_epi32(tlo, thi);
+    return _mm_hadd_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1));
+}
+
+// fold the per-chunk partials into one fp value: sum over chunks of (partial * chunk scale)
+static inline float r_partials_fold(const __m128i & part, const __m128 & davec, const __m128 & ones4) {
+    const __m128 pf = _mm_mul_ps(_mm_cvtepi32_ps(part), davec);
+    return _mm_cvtss_f32(_mm_dp_ps(pf, ones4, 0xF1));
+}
+
+template <typename P>
+static void gemv_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    using tile = typename P::tile;
+
+    const int nb = n / QK_R;
+    const int ncols_interleaved = 4;
+
+    assert(n % QK_R == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs); UNUSED(nr);
+
+    const tile * b_start = (const tile *) vx;
+    const block_q8_R * a_start = (const block_q8_R *) vy;
+
+    const __m256i ones8  = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const tile * b_ptr = b_start + (x * nb);
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int l = 0; l < nb; l++) {
+            const float dw[4] = {
+                q4_R_scale_decode(b_ptr[l].scale[0]),
+                q4_R_scale_decode(b_ptr[l].scale[1]),
+                q4_R_scale_decode(b_ptr[l].scale[2]),
+                q4_R_scale_decode(b_ptr[l].scale[3]),
+            };
+            __m128i st16[4];
+            __m128i of16[4];
+            for (int j = 0; j < 4; j++) {
+                r_window_decode(b_ptr[l].window[j], P::off_lut, st16[j], of16[j]);
+            }
+
+            // one 128-value activation block, one scale for all four weight rows
+            const block_q8_R * ab = &a_start[l];
+            const float da = GGML_CPU_FP16_TO_FP32(ab->d);
+
+            __m256i q8[4];
+            __m128i sum4[4];
+            for (int c2 = 0; c2 < 4; c2++) {
+                q8[c2] = _mm256_loadu_si256((const __m256i *) (ab->qs + 32 * c2));
+                sum4[c2] = r_subblock_sums(q8[c2], ones8, ones16);
+            }
+
+            for (int j = 0; j < 4; j++) {
+                const __m256i st32lo = _mm256_cvtepu8_epi32(st16[j]);
+                const __m256i st32hi = _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(st16[j], st16[j]));
+                const __m256i of32lo = _mm256_cvtepu8_epi32(of16[j]);
+                const __m256i of32hi = _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(of16[j], of16[j]));
+
+                __m128i d4[4];
+                for (int c2 = 0; c2 < 4; c2++) {
+                    d4[c2] = r_subblock_dots(P::payload(b_ptr, l, j, c2), q8[c2], ones16);
+                }
+
+                const __m256i dlo = R_MM256_SET_M128I(d4[1], d4[0]);
+                const __m256i dhi = R_MM256_SET_M128I(d4[3], d4[2]);
+                const __m256i slo = R_MM256_SET_M128I(sum4[1], sum4[0]);
+                const __m256i shi = R_MM256_SET_M128I(sum4[3], sum4[2]);
+
+                const __m128i part = r_chunk_partials(dlo, dhi, slo, shi, st32lo, st32hi, of32lo, of32hi);
+                // single scale per block: just sum the four chunk partials
+                const __m128i h2 = _mm_hadd_epi32(part, part);
+                const int t = _mm_cvtsi128_si32(h2) + _mm_extract_epi32(h2, 1);
+                acc[j] += (float) t * (dw[j] * da);
+            }
+        }
+
+        for (int j = 0; j < 4; j++) {
+            s[x * ncols_interleaved + j] = acc[j];
+        }
+    }
+}
+
+template <typename P>
+static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    using tile = typename P::tile;
+
+    const int nb  = n / QK_R;
+    const int ncols_interleaved = 4;
+    const int nrows_interleaved = 4;
+    const int ntiles_x = nc / ncols_interleaved;
+    const int ntiles_y = nr / nrows_interleaved;
+
+    assert(n % QK_R == 0);
+    assert(nc % ncols_interleaved == 0);
+    assert(nr % nrows_interleaved == 0);
+
+    const tile * b_start = (const tile *) vx;
+    const block_q8_Rx4 * a_start = (const block_q8_Rx4 *) vy;
+
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    // decoded weight rows for one x pass: int8 tiles store q * step + (64 - off), int16 tiles q * step - off
+    const int rowbytes = 4 * P::wbytes * QK_R;
+    const int xpass = MIN(ntiles_x, MAX(1, 4 * 1024 * 1024 / (nb * rowbytes)));
+
+    uint8_t * dec_s = (uint8_t *) ggml_aligned_malloc((size_t) xpass * nb * rowbytes);
+    float   * dw_s  = (float   *) ggml_aligned_malloc((size_t) xpass * nb * 4 * sizeof(float));
+    // int16 activations for the 2-byte payload path, widened once per (y, l) and reused by every x tile
+    __m256i * act16_s = (P::wbytes == 2) ? (__m256i *) ggml_aligned_malloc((size_t) nb * 4 * 128 * 2) : nullptr;
+
+    if (!dec_s || !dw_s || (P::wbytes == 2 && !act16_s)) {
+        ggml_aligned_free(dec_s, (size_t) xpass * nb * rowbytes);
+        ggml_aligned_free(dw_s, (size_t) xpass * nb * 4 * sizeof(float));
+        if (act16_s) {
+            ggml_aligned_free(act16_s, (size_t) nb * 4 * 128 * 2);
+        }
+        return false;
+    }
+
+    for (int xp = 0; xp < ntiles_x; xp += xpass) {
+        const int xpn = MIN(xpass, ntiles_x - xp);
+
+        for (int xi = 0; xi < xpn; xi++) {
+            const tile * b_ptr = b_start + ((xp + xi) * nb);
+            for (int l = 0; l < nb; l++) {
+                const size_t wbase = ((size_t) xi * nb + l) * 4;
+                for (int j = 0; j < 4; j++) {
+                    dw_s[wbase + j] = q4_R_scale_decode(b_ptr[l].scale[j]);
+                    __m128i st16, of16;
+                    r_window_decode(b_ptr[l].window[j], P::off_lut, st16, of16);
+                    P::decode_row(b_ptr, l, j, st16, of16, dec_s + ((size_t) xi * nb + l) * rowbytes + (size_t) j * P::wbytes * QK_R);
+                }
+            }
+        }
+
+        for (int y = 0; y < ntiles_y; y++) {
+            const block_q8_Rx4 * a_ptr = a_start + (y * nb);
+
+            if constexpr (P::wbytes == 2) {
+                for (int l = 0; l < nb; l++) {
+                    const block_q8_Rx4 * ab = &a_ptr[l];
+                    for (int a = 0; a < 4; a++) {
+                        const __m256i * av = (const __m256i *) ab->qs[a];
+                        __m256i * a16 = act16_s + ((size_t) l * 4 + a) * 8;
+                        const __m256i a0 = _mm256_loadu_si256(av + 0);
+                        const __m256i a1 = _mm256_loadu_si256(av + 1);
+                        const __m256i a2 = _mm256_loadu_si256(av + 2);
+                        const __m256i a3 = _mm256_loadu_si256(av + 3);
+                        _mm256_storeu_si256(a16 + 0, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a0)));
+                        _mm256_storeu_si256(a16 + 1, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a0, 1)));
+                        _mm256_storeu_si256(a16 + 2, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a1)));
+                        _mm256_storeu_si256(a16 + 3, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a1, 1)));
+                        _mm256_storeu_si256(a16 + 4, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a2)));
+                        _mm256_storeu_si256(a16 + 5, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a2, 1)));
+                        _mm256_storeu_si256(a16 + 6, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a3)));
+                        _mm256_storeu_si256(a16 + 7, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a3, 1)));
+                    }
+                }
+            }
+
+            for (int xi = 0; xi < xpn; xi++) {
+                // one activation row at a time: the 8-lane accumulators persist across all
+                // blocks and are reduced once per output row, amortizing the reduction
+                for (int a = 0; a < 4; a++) {
+                    __m256 accv[4]; // [weight_row], 8 fp lanes of 16-value group partials
+                    for (int j = 0; j < 4; j++) {
+                        accv[j] = _mm256_setzero_ps();
+                    }
+                    for (int l = 0; l < nb; l++) {
+                        const block_q8_Rx4 * ab = &a_ptr[l];
+                        const size_t wbase = ((size_t) xi * nb + l) * 4;
+                        const uint8_t * dec = dec_s + ((size_t) xi * nb + l) * rowbytes;
+                        const float daa = GGML_CPU_FP16_TO_FP32(ab->d[a]);
+
+                        if constexpr (P::wbytes == 1) {
+                            const __m256i * av = (const __m256i *) ab->qs[a];
+                            const __m256i av0 = _mm256_loadu_si256(av + 0);
+                            const __m256i av1 = _mm256_loadu_si256(av + 1);
+                            const __m256i av2 = _mm256_loadu_si256(av + 2);
+                            const __m256i av3 = _mm256_loadu_si256(av + 3);
+                            // the +64 payload bias cancels in the lane sum: subtract a uniform 8 * bsum per lane,
+                            // the residuals sum to zero across the 8 lanes, so the correction is exact
+                            const __m256i corr = _mm256_set1_epi32((int) (8 * ab->bsum[a]));
+                            for (int j = 0; j < 4; j++) {
+                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 0), av0), ones16);
+                                const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 1), av1), ones16);
+                                const __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 2), av2), ones16);
+                                const __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 3), av3), ones16);
+                                const __m256i dd = _mm256_sub_epi32(_mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)), corr);
+                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                            }
+                        } else {
+                            const __m256i * a16 = act16_s + ((size_t) l * 4 + a) * 8;
+                            for (int j = 0; j < 4; j++) {
+                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                const __m256i d0 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 0), _mm256_loadu_si256(a16 + 0));
+                                const __m256i d1 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 1), _mm256_loadu_si256(a16 + 1));
+                                const __m256i d2 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 2), _mm256_loadu_si256(a16 + 2));
+                                const __m256i d3 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 3), _mm256_loadu_si256(a16 + 3));
+                                const __m256i d4 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 4), _mm256_loadu_si256(a16 + 4));
+                                const __m256i d5 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 5), _mm256_loadu_si256(a16 + 5));
+                                const __m256i d6 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 6), _mm256_loadu_si256(a16 + 6));
+                                const __m256i d7 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 7), _mm256_loadu_si256(a16 + 7));
+                                const __m256i dd = _mm256_add_epi32(
+                                    _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)),
+                                    _mm256_add_epi32(_mm256_add_epi32(d4, d5), _mm256_add_epi32(d6, d7)));
+                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                            }
+                        }
+                    }
+
+                    for (int j = 0; j < 4; j++) {
+                        const __m256 h = _mm256_hadd_ps(accv[j], accv[j]);
+                        const __m128 p = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+                        const __m128 q = _mm_hadd_ps(p, p);
+                        s[(y * 4 + a) * bs + (xp + xi) * 4 + j] = _mm_cvtss_f32(q);
+                    }
+                }
+            }
+        }
+    }
+
+    ggml_aligned_free(dec_s, (size_t) xpass * nb * rowbytes);
+    ggml_aligned_free(dw_s, (size_t) xpass * nb * 4 * sizeof(float));
+    if (act16_s) {
+        ggml_aligned_free(act16_s, (size_t) nb * 4 * 128 * 2);
+    }
+    return true;
+}
+#endif
+
+void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        gemv_qx_R_4x4_q8_R_avx<r_q4_R>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+#endif
+
+    ggml_gemv_q4_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_q3_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        gemv_qx_R_4x4_q8_R_avx<r_q3_R>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+#endif
+
+    ggml_gemv_q3_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_q5_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        gemv_qx_R_4x4_q8_R_avx<r_q5_R>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+#endif
+
+    ggml_gemv_q5_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_q6_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        gemv_qx_R_4x4_q8_R_avx<r_q6_R>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+#endif
+
+    ggml_gemv_q6_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        if (gemm_qx_R_4x4_q8_R_avx<r_q4_R>(n, s, bs, vx, vy, nr, nc)) {
+            return;
+        }
+    }
+#endif
+
+    ggml_gemm_q4_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q3_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        if (gemm_qx_R_4x4_q8_R_avx<r_q3_R>(n, s, bs, vx, vy, nr, nc)) {
+            return;
+        }
+    }
+#endif
+
+    ggml_gemm_q3_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q5_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        if (gemm_qx_R_4x4_q8_R_avx<r_q5_R>(n, s, bs, vx, vy, nr, nc)) {
+            return;
+        }
+    }
+#endif
+
+    ggml_gemm_q5_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q6_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    {
+        if (gemm_qx_R_4x4_q8_R_avx<r_q6_R>(n, s, bs, vx, vy, nr, nc)) {
+            return;
+        }
+    }
+#endif
+
+    ggml_gemm_q6_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}

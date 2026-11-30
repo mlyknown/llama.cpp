@@ -260,7 +260,11 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_Q3_R     = 44, // RungQ 3-bit structured window quantization
+        GGML_TYPE_Q4_R     = 45, // RungQ 4-bit structured window quantization
+        GGML_TYPE_Q5_R     = 46, // RungQ 5-bit structured window quantization
+        GGML_TYPE_Q6_R     = 47, // RungQ 6-bit structured window quantization
+        GGML_TYPE_COUNT   = 48,
     };
 
     // [TAG_GGML_PREC]
