@@ -6444,11 +6444,23 @@ static inline __m256i r_bytes_from_bits_32(const uint8_t * x) {
 
 // window code -> reconstruction slope/intercept: step = pw + nw, offset = U * nw
 // q6 offsets (63*nw, up to 504) overflow uint8: its LUT holds nw and the kernels scale by off_mul
-static const uint8_t r_step_lut[16] = {2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14};
-static const uint8_t r_off_lut_3[16] = {7, 14, 21, 21, 21, 28, 28, 28, 35, 35, 35, 42, 49, 49, 56, 56};
-static const uint8_t r_off_lut_4[16] = {15, 30, 45, 45, 45, 60, 60, 60, 75, 75, 75, 90, 105, 105, 120, 120};
-static const uint8_t r_off_lut_5[16] = {31, 62, 93, 93, 93, 124, 124, 124, 155, 155, 155, 186, 217, 217, 248, 248};
-static const uint8_t r_nw_lut_6[16]  = {1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8};
+// filled from kR4pw/kR4nw at load time
+static uint8_t r_step_lut[16];
+static uint8_t r_off_lut_3[16];
+static uint8_t r_off_lut_4[16];
+static uint8_t r_off_lut_5[16];
+static uint8_t r_nw_lut_6[16];
+
+[[maybe_unused]] static const bool r_luts_ready = [] {
+    for (int k = 0; k < 16; k++) {
+        r_step_lut[k]  = kR4pw[k] + kR4nw[k];
+        r_off_lut_3[k] = 7 * kR4nw[k];
+        r_off_lut_4[k] = 15 * kR4nw[k];
+        r_off_lut_5[k] = 31 * kR4nw[k];
+        r_nw_lut_6[k]  = kR4nw[k];
+    }
+    return true;
+}();
 
 // decode the 16 window codes of one row into per-subblock step/offset bytes
 static inline void r_window_decode(const uint8_t * window, const uint8_t * off_lut, __m128i & st16, __m128i & of16) {

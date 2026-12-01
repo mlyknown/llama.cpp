@@ -4213,6 +4213,18 @@ static inline __m256i q_R_twobits_natural(const uint8_t * ptr) {
 }
 #endif
 
+#if defined(__AVX2__)
+// window code -> step = pw + nw and offset byte u * nw (x86 has no 8-bit multiply: widen to 16 bits)
+static inline void q_R_window_luts(int16_t u, __m128i * step_lut, __m128i * off_lut) {
+    const __m128i pw = _mm_loadu_si128((const __m128i *) kR4pw);
+    const __m128i nw = _mm_loadu_si128((const __m128i *) kR4nw);
+    *step_lut = _mm_add_epi8(pw, nw);
+    const __m128i lo = _mm_mullo_epi16(_mm_cvtepu8_epi16(nw), _mm_set1_epi16(u));
+    const __m128i hi = _mm_mullo_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(nw, 8)), _mm_set1_epi16(u));
+    *off_lut = _mm_packus_epi16(lo, hi);
+}
+#endif
+
 void ggml_vec_dot_q4_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int64_t nb = n / QK_R;
 
@@ -4233,8 +4245,8 @@ void ggml_vec_dot_q4_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-    const __m128i step_lut = _mm_setr_epi8(2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14);
-    const __m128i off_lut  = _mm_setr_epi8(15, 30, 45, 45, 45, 60, 60, 60, 75, 75, 75, 90, 105, 105, 120, 120);
+    __m128i step_lut, off_lut;
+    q_R_window_luts(15, &step_lut, &off_lut);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -4340,8 +4352,8 @@ void ggml_vec_dot_q5_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-    const __m128i step_lut = _mm_setr_epi8(2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14);
-    const __m128i off_lut  = _mm_setr_epi8(31, 62, 93, 93, 93, 124, 124, 124, 155, 155, 155, 186, 217, 217, 248, 248);
+    __m128i step_lut, off_lut;
+    q_R_window_luts(31, &step_lut, &off_lut);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -4447,8 +4459,8 @@ void ggml_vec_dot_q6_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw; the off LUT holds nw, scaled by U = 63 below
-    const __m128i step_lut = _mm_setr_epi8(2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14);
-    const __m128i off_lut  = _mm_setr_epi8(1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8);
+    __m128i step_lut, off_lut;
+    q_R_window_luts(1, &step_lut, &off_lut);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -4554,8 +4566,8 @@ void ggml_vec_dot_q3_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-    const __m128i step_lut = _mm_setr_epi8(2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14);
-    const __m128i off_lut  = _mm_setr_epi8(7, 14, 21, 21, 21, 28, 28, 28, 35, 35, 35, 42, 49, 49, 56, 56);
+    __m128i step_lut, off_lut;
+    q_R_window_luts(7, &step_lut, &off_lut);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {

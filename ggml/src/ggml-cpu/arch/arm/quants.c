@@ -4555,12 +4555,6 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined(__ARM_FEATURE_DOTPROD)
 
-static const uint8_t kR4_step_lut[16] = {2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14};
-static const uint8_t kR4_off_lut_q3_R[16] = {7, 14, 21, 21, 21, 28, 28, 28, 35, 35, 35, 42, 49, 49, 56, 56};
-static const uint8_t kR4_off_lut_q4_R[16] = {15, 30, 45, 45, 45, 60, 60, 60, 75, 75, 75, 90, 105, 105, 120, 120};
-static const uint8_t kR4_off_lut_q5_R[16] = {31, 62, 93, 93, 93, 124, 124, 124, 155, 155, 155, 186, 217, 217, 248, 248};
-// q6_R offsets (63*nw) overflow uint8: this LUT holds nw, the kernel scales by U = 63
-static const uint8_t kR4_nw_lut_q6_R[16] = {1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8};
 static const uint8_t kR4_bit_mask[16]    = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
 
 // 16 nibble bytes -> two 16-byte payload vectors, values 0..15 and 16..31 in natural order
@@ -4637,7 +4631,8 @@ static inline int32x4_t q_R_sum_sb(const int8x16_t a0, const int8x16_t a1) {
                         vpadd_s32(vget_low_s32(sB), vget_high_s32(sB)));
 }
 
-#define Q_R_VEC_DOT_IMPL(TNAME, OFF_LUT, OFF_MUL, ...)                                                                \
+// OFF_U8 * nw is the per-window offset LUT byte, OFF_MUL scales it back to U * nw (q6_R: U * nw overflows uint8)
+#define Q_R_VEC_DOT_IMPL(TNAME, OFF_U8, OFF_MUL, ...)                                                                \
 void ggml_vec_dot_##TNAME##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,   \
         size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {                                     \
     const int64_t nb = n / QK_R;                                                                            \
@@ -4647,8 +4642,8 @@ void ggml_vec_dot_##TNAME##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, cons
     const block_##TNAME * GGML_RESTRICT x = vx;                                                             \
     const block_q8_0 * GGML_RESTRICT y = vy;                                                                \
     float sumf = 0;                                                                                         \
-    const uint8x16_t step_lut = vld1q_u8(kR4_step_lut);                                                     \
-    const uint8x16_t off_lut  = vld1q_u8(OFF_LUT);                                                          \
+    const uint8x16_t step_lut = vaddq_u8(vld1q_u8(kR4pw), vld1q_u8(kR4nw));                                 \
+    const uint8x16_t off_lut  = vmulq_u8(vld1q_u8(kR4nw), vdupq_n_u8(OFF_U8));                               \
     for (int64_t ib = 0; ib < nb; ++ib) {                                                                   \
         const float d = q4_R_scale_decode(x[ib].scale);                                                     \
         uint64_t ww; memcpy(&ww, x[ib].window, 8);                                                          \
@@ -4678,24 +4673,24 @@ void ggml_vec_dot_##TNAME##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, cons
     *s = sumf;                                                                                              \
 }
 
-Q_R_VEC_DOT_IMPL(q3_R, kR4_off_lut_q3_R, 1,
+Q_R_VEC_DOT_IMPL(q3_R, 7, 1,
     q_R_twobits_natural(x[ib].q2 + 8*c2, &m0, &m1);
     uint8x16_t b0, b1;
     q_R_onebits_natural(x[ib].q1 + 4*c2, &b0, &b1);
     m0 = vorrq_u8(m0, vshlq_n_u8(b0, 2));
     m1 = vorrq_u8(m1, vshlq_n_u8(b1, 2));
 )
-Q_R_VEC_DOT_IMPL(q4_R, kR4_off_lut_q4_R, 1,
+Q_R_VEC_DOT_IMPL(q4_R, 15, 1,
     q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
 )
-Q_R_VEC_DOT_IMPL(q5_R, kR4_off_lut_q5_R, 1,
+Q_R_VEC_DOT_IMPL(q5_R, 31, 1,
     q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
     uint8x16_t b0, b1;
     q_R_onebits_natural(x[ib].qh + 4*c2, &b0, &b1);
     m0 = vorrq_u8(m0, vshlq_n_u8(b0, 4));
     m1 = vorrq_u8(m1, vshlq_n_u8(b1, 4));
 )
-Q_R_VEC_DOT_IMPL(q6_R, kR4_nw_lut_q6_R, 63,
+Q_R_VEC_DOT_IMPL(q6_R, 1, 63,
     q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
     uint8x16_t f0, f1;
     q_R_twobits_natural(x[ib].qh + 8*c2, &f0, &f1);
