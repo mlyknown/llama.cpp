@@ -76,6 +76,30 @@ GGML_API void dequantize_row_q4_R(const block_q4_R * GGML_RESTRICT x, float * GG
 GGML_API void dequantize_row_q5_R(const block_q5_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q6_R(const block_q6_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
+// RT-family window table: runtime, one per process, set from the model's GGUF metadata
+// "rungq.window_table" (16 bytes, (pw<<4)|nw each) before any RT tensor is used
+GGML_API uint8_t ggml_rt4_pw[16];
+GGML_API uint8_t ggml_rt4_nw[16];
+GGML_API uint8_t ggml_rt4_step[16];
+GGML_API uint8_t ggml_rt4_off3[16];
+GGML_API uint8_t ggml_rt4_off4[16];
+GGML_API uint8_t ggml_rt4_off5[16];
+// set the RT table from 16 bytes; returns false and keeps the current table on invalid input
+GGML_API bool ggml_rt4_table_set(const uint8_t bytes[16]);
+
+GGML_API void   quantize_row_q3_RT_ref(const float * GGML_RESTRICT x, block_q3_RT * GGML_RESTRICT y, int64_t k);
+GGML_API void   quantize_row_q4_RT_ref(const float * GGML_RESTRICT x, block_q4_RT * GGML_RESTRICT y, int64_t k);
+GGML_API void   quantize_row_q5_RT_ref(const float * GGML_RESTRICT x, block_q5_RT * GGML_RESTRICT y, int64_t k);
+GGML_API void   quantize_row_q6_RT_ref(const float * GGML_RESTRICT x, block_q6_RT * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_q3_RT(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * GGML_RESTRICT imatrix);
+GGML_API size_t quantize_q4_RT(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * GGML_RESTRICT imatrix);
+GGML_API size_t quantize_q5_RT(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * GGML_RESTRICT imatrix);
+GGML_API size_t quantize_q6_RT(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * GGML_RESTRICT imatrix);
+GGML_API void   dequantize_row_q3_RT(const block_q3_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void   dequantize_row_q4_RT(const block_q4_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void   dequantize_row_q5_RT(const block_q5_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void   dequantize_row_q6_RT(const block_q6_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
 GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 

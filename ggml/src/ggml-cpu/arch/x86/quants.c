@@ -4654,3 +4654,438 @@ void ggml_vec_dot_q3_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = sumf;
 }
+// ---- Qx_RT vec_dot: runtime window table ----
+void ggml_vec_dot_q3_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const block_q3_RT * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off3);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        // 16 window codes, in subblock order
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut,  w16);
+
+        // coefficients for the 4 subblocks of each 32-value chunk, c2 covers subblocks 4*c2 .. 4*c2+3
+        const __m128i st8[4] = {
+            step16,
+            _mm_bsrli_si128(step16, 4),
+            _mm_bsrli_si128(step16, 8),
+            _mm_bsrli_si128(step16, 12),
+        };
+        const __m128i of8[4] = {
+            off16,
+            _mm_bsrli_si128(off16, 4),
+            _mm_bsrli_si128(off16, 8),
+            _mm_bsrli_si128(off16, 12),
+        };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) yb->qs);
+
+            // activation sum per subblock, precomputed at quantization time
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            // merged payloads, one byte per value in natural order: q in [0, U]
+            const __m256i h2 = q_R_twobits_natural(x[ib].q2 + 8*c2);
+            const __m256i b1 = _mm256_and_si256(bytes_from_bits_32(x[ib].q1 + 4*c2), ones8);
+            const __m256i merged = _mm256_or_si256(h2, _mm256_slli_epi16(b1, 2));
+            // dot per subblock
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            int sumi = 0;
+            for (int is = 0; is < 4; ++is) {
+                const int k = 4*c2 + is;
+                const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+                const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+                const int off = 7 * ggml_rt4_nw[code];
+
+                int dot = 0, sy = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = k*8 + j;
+                    const int q = (((x[ib].q2[idx/4] >> (2 * (idx % 4))) & 3) | (((x[ib].q1[idx/8] >> (idx % 8)) & 1) << 2));
+                    dot += q * yb->qs[is*8 + j];
+                    sy  += yb->qs[is*8 + j];
+                }
+
+                sumi += step * dot - off * sy;
+            }
+
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+        }
+    }
+#endif
+
+    *s = sumf;
+}
+
+
+void ggml_vec_dot_q4_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const block_q4_RT * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off4);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        // 16 window codes, in subblock order
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut,  w16);
+
+        // coefficients for the 4 subblocks of each 32-value chunk, c2 covers subblocks 4*c2 .. 4*c2+3
+        const __m128i st8[4] = {
+            step16,
+            _mm_bsrli_si128(step16, 4),
+            _mm_bsrli_si128(step16, 8),
+            _mm_bsrli_si128(step16, 12),
+        };
+        const __m128i of8[4] = {
+            off16,
+            _mm_bsrli_si128(off16, 4),
+            _mm_bsrli_si128(off16, 8),
+            _mm_bsrli_si128(off16, 12),
+        };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) yb->qs);
+
+            // activation sum per subblock, precomputed at quantization time
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            // merged payloads, one byte per value in natural order: q in [0, U]
+            const __m256i merged = q_R_nibbles_natural(x[ib].qs + 16*c2);
+            // dot per subblock
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            int sumi = 0;
+            for (int is = 0; is < 4; ++is) {
+                const int k = 4*c2 + is;
+                const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+                const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+                const int off = 15 * ggml_rt4_nw[code];
+
+                int dot = 0, sy = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = k*8 + j;
+                    const int q = ((x[ib].qs[idx/2] >> (4 * (idx % 2))) & 0xF);
+                    dot += q * yb->qs[is*8 + j];
+                    sy  += yb->qs[is*8 + j];
+                }
+
+                sumi += step * dot - off * sy;
+            }
+
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+        }
+    }
+#endif
+
+    *s = sumf;
+}
+
+
+
+void ggml_vec_dot_q5_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const block_q5_RT * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off5);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        // 16 window codes, in subblock order
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut,  w16);
+
+        // coefficients for the 4 subblocks of each 32-value chunk, c2 covers subblocks 4*c2 .. 4*c2+3
+        const __m128i st8[4] = {
+            step16,
+            _mm_bsrli_si128(step16, 4),
+            _mm_bsrli_si128(step16, 8),
+            _mm_bsrli_si128(step16, 12),
+        };
+        const __m128i of8[4] = {
+            off16,
+            _mm_bsrli_si128(off16, 4),
+            _mm_bsrli_si128(off16, 8),
+            _mm_bsrli_si128(off16, 12),
+        };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) yb->qs);
+
+            // activation sum per subblock, precomputed at quantization time
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            // merged payloads, one byte per value in natural order: q in [0, U]
+            const __m256i b1 = _mm256_and_si256(bytes_from_bits_32(x[ib].qh + 4*c2), ones8);
+            const __m256i merged = _mm256_or_si256(q_R_nibbles_natural(x[ib].qs + 16*c2), _mm256_slli_epi16(b1, 4));
+            // dot per subblock
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            int sumi = 0;
+            for (int is = 0; is < 4; ++is) {
+                const int k = 4*c2 + is;
+                const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+                const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+                const int off = 31 * ggml_rt4_nw[code];
+
+                int dot = 0, sy = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = k*8 + j;
+                    const int q = (((x[ib].qs[idx/2] >> (4 * (idx % 2))) & 0xF) | (((x[ib].qh[idx/8] >> (idx % 8)) & 1) << 4));
+                    dot += q * yb->qs[is*8 + j];
+                    sy  += yb->qs[is*8 + j];
+                }
+
+                sumi += step * dot - off * sy;
+            }
+
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+        }
+    }
+#endif
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_q6_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const block_q6_RT * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    // window code -> reconstruction slope/intercept: step = pw + nw; the off LUT holds nw, scaled by U = 63 below
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_nw);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        // 16 window codes, in subblock order
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut,  w16);
+
+        // coefficients for the 4 subblocks of each 32-value chunk, c2 covers subblocks 4*c2 .. 4*c2+3
+        const __m128i st8[4] = {
+            step16,
+            _mm_bsrli_si128(step16, 4),
+            _mm_bsrli_si128(step16, 8),
+            _mm_bsrli_si128(step16, 12),
+        };
+        const __m128i of8[4] = {
+            off16,
+            _mm_bsrli_si128(off16, 4),
+            _mm_bsrli_si128(off16, 8),
+            _mm_bsrli_si128(off16, 12),
+        };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) yb->qs);
+
+            // activation sum per subblock, precomputed at quantization time
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            // merged payloads, one byte per value in natural order: q in [0, U]
+            const __m256i h2 = q_R_twobits_natural(x[ib].qh + 8*c2);
+            const __m256i merged = _mm256_or_si256(q_R_nibbles_natural(x[ib].qs + 16*c2), _mm256_slli_epi16(h2, 4));
+            // dot per subblock
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_mullo_epi32(_mm_cvtepu8_epi32(of8[c2]), _mm_set1_epi32(63));
+
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+
+            int sumi = 0;
+            for (int is = 0; is < 4; ++is) {
+                const int k = 4*c2 + is;
+                const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+                const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+                const int off = 63 * ggml_rt4_nw[code];
+
+                int dot = 0, sy = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = k*8 + j;
+                    const int q = (((x[ib].qs[idx/2] >> (4 * (idx % 2))) & 0xF) | (((x[ib].qh[idx/4] >> (2 * (idx % 4))) & 3) << 4));
+                    dot += q * yb->qs[is*8 + j];
+                    sy  += yb->qs[is*8 + j];
+                }
+
+                sumi += step * dot - off * sy;
+            }
+
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+        }
+    }
+#endif
+
+    *s = sumf;
+}

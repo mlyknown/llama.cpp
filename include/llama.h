@@ -163,6 +163,10 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q3_R          = 44, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_R          = 45, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_R          = 46, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q3_RT         = 47, // RT: per-model window table
+        LLAMA_FTYPE_MOSTLY_Q4_RT         = 48,
+        LLAMA_FTYPE_MOSTLY_Q5_RT         = 49,
+        LLAMA_FTYPE_MOSTLY_Q6_RT         = 50,
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -479,6 +483,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const uint8_t * rungq_table;                                // R-family window table, 16 bytes (pw<<4)|nw; NULL = keep the current table
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

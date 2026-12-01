@@ -264,7 +264,11 @@ extern "C" {
         GGML_TYPE_Q4_R     = 45, // RungQ 4-bit structured window quantization
         GGML_TYPE_Q5_R     = 46, // RungQ 5-bit structured window quantization
         GGML_TYPE_Q6_R     = 47, // RungQ 6-bit structured window quantization
-        GGML_TYPE_COUNT   = 48,
+        GGML_TYPE_Q3_RT    = 48, // RungQ RT: fixed-layout, per-model window table (GGUF)
+        GGML_TYPE_Q4_RT    = 49,
+        GGML_TYPE_Q5_RT    = 50,
+        GGML_TYPE_Q6_RT    = 51,
+        GGML_TYPE_COUNT   = 52,
     };
 
     // [TAG_GGML_PREC]

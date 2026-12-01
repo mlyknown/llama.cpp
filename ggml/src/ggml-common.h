@@ -377,6 +377,14 @@ typedef struct {
     uint8_t qs[QK_R/2];            // 4-bit low payloads (64 bytes)
     uint8_t qh[QK_R/4];            // 2 bits per value, 4 values per byte (32 bytes)
 } block_q6_R;
+
+// Qx_RT: same block layout as Qx_R; the window codes index the model's own table
+// (GGUF metadata "rungq.window_table") instead of the fixed R table
+typedef block_q3_R block_q3_RT;
+typedef block_q4_R block_q4_RT;
+typedef block_q5_R block_q5_RT;
+typedef block_q6_R block_q6_RT;
+
 static_assert(sizeof(block_q6_R) == 1 + QK_R/16 + QK_R/2 + QK_R/4, "wrong q6_R block size/padding");
 
 // 5-bit quantization
@@ -561,10 +569,18 @@ GGML_TABLE_BEGIN(uint8_t, kR4nw, 16)
     1, 2, 1, 2, 3, 1, 3, 2, 4, 1, 4, 2, 3, 4, 3, 4,
 GGML_TABLE_END()
 
-// Q4_R block scale, unsigned E5M3: byte = E*8 + M, value = 2^(E-16) * (1 + M/8), no subnormals
+// Q4_R block scale, unsigned E5M3: byte = E*8 + M, value = 2^(E-15) * (1 + M/8), no subnormals
 static inline float q4_R_scale_decode(uint8_t s) {
     union { uint32_t u; float f; } v;
-    v.u = (((uint32_t)(s >> 3) + 111) << 23) | ((uint32_t)(s & 7) << 20);
+    v.u = (((uint32_t)(s >> 3) + 112) << 23) | ((uint32_t)(s & 7) << 20);
+    return v.f;
+}
+
+// Qx_RT block scale, unsigned E5M3 with bias 15: byte = E*8 + M, value = 2^(E-15) * (1 + M/8)
+// RT models carry their own window table in the GGUF; the scale convention matches it
+static inline float q4_RT_scale_decode(uint8_t s) {
+    union { uint32_t u; float f; } v;
+    v.u = (((uint32_t)(s >> 3) + 112) << 23) | ((uint32_t)(s & 7) << 20);
     return v.f;
 }
 

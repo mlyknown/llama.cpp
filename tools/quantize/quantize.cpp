@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <signal.h>
+#include <sstream>
 #include <unordered_map>
 
 #if defined(_WIN32)
@@ -71,6 +72,10 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q4_R",     LLAMA_FTYPE_MOSTLY_Q4_R,     " 4.5625 bpw quantization",          },
     { "Q5_R",     LLAMA_FTYPE_MOSTLY_Q5_R,     " 5.5625 bpw quantization",          },
     { "Q6_R",     LLAMA_FTYPE_MOSTLY_Q6_R,     " 6.5625 bpw quantization",          },
+    { "Q3_RT",    LLAMA_FTYPE_MOSTLY_Q3_RT,    " 3.5625 bpw, per-model window table", },
+    { "Q4_RT",    LLAMA_FTYPE_MOSTLY_Q4_RT,    " 4.5625 bpw, per-model window table", },
+    { "Q5_RT",    LLAMA_FTYPE_MOSTLY_Q5_RT,    " 5.5625 bpw, per-model window table", },
+    { "Q6_RT",    LLAMA_FTYPE_MOSTLY_Q6_RT,    " 6.5625 bpw, per-model window table", },
     { "Q8_0",     LLAMA_FTYPE_MOSTLY_Q8_0,     " 7.96G, +0.0026 ppl @ Llama-3-8B",  },
     { "F16",      LLAMA_FTYPE_MOSTLY_F16,      "14.00G, +0.0020 ppl @ Mistral-7B",  },
     { "BF16",     LLAMA_FTYPE_MOSTLY_BF16,     "14.00G, -0.0050 ppl @ Mistral-7B",  },
@@ -140,6 +145,9 @@ static void usage(const char * executable) {
     printf("                                      disable k-quant mixtures and quantize all tensors to the same type\n");
     printf("  --imatrix file_name\n");
     printf("                                      use data in file_name as importance matrix for quant optimizations\n");
+    printf("  --rungq-table \"42,33,...\"\n");
+    printf("                                      R-family window table, 16 hex bytes (pw<<4)|nw, comma or space separated;\n");
+    printf("                                      overrides the model's table and is recorded in the output file\n");
     printf("  --include-weights tensor_name\n");
     printf("                                      use importance matrix for this/these tensor(s)\n");
     printf("  --exclude-weights tensor_name\n");
@@ -618,6 +626,9 @@ int llama_quantize(int argc, char ** argv) {
 
     int arg_idx = 1;
     std::string imatrix_file;
+    uint8_t rungq_table[16];
+    int rungq_bytes_read = 0;
+    bool have_rungq_table = false;
     std::vector<std::string> included_weights;
     std::vector<std::string> excluded_weights;
     std::vector<llama_model_kv_override> kv_overrides;
@@ -695,6 +706,27 @@ int llama_quantize(int argc, char ** argv) {
             } else {
                 usage(argv[0]);
             }
+        } else if (strcmp(argv[arg_idx], "--rungq-table") == 0) {
+            if (arg_idx < argc-1) {
+                std::string s = argv[++arg_idx];
+                std::replace(s.begin(), s.end(), ',', ' ');
+                std::istringstream iss(s);
+                unsigned v;
+                while (rungq_bytes_read < 16 && iss >> std::hex >> v) {
+                    if ((v >> 4) < 1 || (v >> 4) > 8 || (v & 0xF) < 1 || (v & 0xF) > 8) {
+                        fprintf(stderr, "error: --rungq-table byte %02X out of [1,8]^2\n", v);
+                        return 1;
+                    }
+                    rungq_table[rungq_bytes_read++] = (uint8_t) v;
+                }
+                if (rungq_bytes_read != 16) {
+                    fprintf(stderr, "error: --rungq-table needs 16 bytes, got %d\n", rungq_bytes_read);
+                    return 1;
+                }
+                have_rungq_table = true;
+            } else {
+                usage(argv[0]);
+            }
         } else if (strcmp(argv[arg_idx], "--include-weights") == 0) {
             if (arg_idx < argc-1) {
                 included_weights.emplace_back(argv[++arg_idx]);
@@ -733,6 +765,10 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (target_bpw != -1.0f && target_size != -1) {
         usage(argv[0]);
+    }
+
+    if (have_rungq_table) {
+        params.rungq_table = rungq_table;
     }
 
     std::vector<std::string> imatrix_datasets;

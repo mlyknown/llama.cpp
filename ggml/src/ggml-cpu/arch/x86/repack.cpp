@@ -6536,7 +6536,8 @@ struct r_q4_R {
     using tile = block_q4_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_4;
     static constexpr int off_mul = 1;
-    static constexpr bool signed_tile = true;
+    // symmetric table keeps |w| <= 60: fits the u8 (+64) bias envelope, K-style maddubs path
+    static constexpr bool signed_tile = false;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         return r_nibbles_natural(b[l].qs[j] + 16 * c2);
     }    static constexpr int wbytes = 1;

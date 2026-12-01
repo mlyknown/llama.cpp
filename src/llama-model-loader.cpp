@@ -2,6 +2,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml.h"
+#include "../ggml/src/ggml-quants.h" // R-family window table (ggml/src is not on the include path)
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
@@ -584,6 +585,19 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+
+        // R-family window table: one table per model, recorded in the file metadata.
+        // Process-global: the last loaded model wins; set before any R-family tensor is used.
+        {
+            const int64_t key_id = gguf_find_key(metadata, "rungq.window_table");
+            if (key_id >= 0 && gguf_get_arr_type(metadata, key_id) == GGUF_TYPE_UINT8 &&
+                gguf_get_arr_n(metadata, key_id) == 16) {
+                const uint8_t * rt = (const uint8_t *) gguf_get_arr_data(metadata, key_id);
+                if (!ggml_rt4_table_set(rt)) {
+                    LLAMA_LOG_WARN("%s: invalid rungq.window_table in %s, keeping the current table\n", __func__, fname.c_str());
+                }
+            }
+        }
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);

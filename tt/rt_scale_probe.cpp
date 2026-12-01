@@ -2,7 +2,7 @@
 // and does grid widening recover what a center shift would?
 //
 // On real bf16 tensors, compares:
-//   - fixed R table (pw,nw in [1,4]) vs learned RT table (pw,nw in [1,8], kui.wang's global table)
+//   - fixed R table (pw,nw in [1,4]) vs learned RT table (pw,nw in [1,8])
 //   - oracle exhaustive E5M3 scan vs the production 3-stage search, 4 knob combos:
 //     center amax/(4U) vs amax/(8U)  x  narrow grid [0.875,1.25] vs wide grid
 //
@@ -63,7 +63,7 @@ static inline double round_half_even(double v) {
 static const int T_R_pw[16]  = {1, 1, 2, 2, 1, 3, 2, 3, 1, 4, 2, 4, 3, 3, 4, 4};
 static const int T_R_nw[16]  = {1, 2, 1, 2, 3, 1, 3, 2, 4, 1, 4, 2, 3, 4, 3, 4};
 
-// kui.wang's learned global table (two-digit = (pw,nw)), same nibble encoding
+// learned global table (two-digit = (pw,nw)), same nibble encoding
 static const int T_RT_pw[16] = {1, 2, 3, 4, 8, 2, 5, 7, 3, 4, 6, 5, 4, 8, 4, 6};
 static const int T_RT_nw[16] = {1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8};
 

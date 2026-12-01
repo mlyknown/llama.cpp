@@ -4716,3 +4716,74 @@ void ggml_vec_dot_q6_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 }
 
 #endif
+// ---- Qx_RT vec_dot: runtime window table ----
+
+#if defined(__ARM_FEATURE_DOTPROD)
+
+#define Q_RT_VEC_DOT_IMPL(TNAME, OFF_LUT, OFF_MUL, ...)                                                                \
+void ggml_vec_dot_##TNAME##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,   \
+        size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {                                     \
+    const int64_t nb = n / QK_R;                                                                            \
+    assert(n % QK_R == 0);                                                                                  \
+    assert(nrc == 1);                                                                                       \
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);                                                        \
+    const block_##TNAME * GGML_RESTRICT x = vx;                                                             \
+    const block_q8_0 * GGML_RESTRICT y = vy;                                                                \
+    float sumf = 0;                                                                                         \
+    const uint8x16_t step_lut = vld1q_u8(ggml_rt4_step);                                                     \
+    const uint8x16_t off_lut  = vld1q_u8(OFF_LUT);                                                          \
+    for (int64_t ib = 0; ib < nb; ++ib) {                                                                   \
+        const float d = q4_RT_scale_decode(x[ib].scale);                                                     \
+        uint64_t ww; memcpy(&ww, x[ib].window, 8);                                                          \
+        const uint8x16_t w8 = vreinterpretq_u8_u64(vdupq_n_u64(ww));                                        \
+        const uint8x16_t codes = vzip1q_u8(vandq_u8(w8, vdupq_n_u8(0xF)), vshrq_n_u8(w8, 4));               \
+        const uint8x16_t st_all = vqtbl1q_u8(step_lut, codes);                                              \
+        const uint8x16_t of_all = vqtbl1q_u8(off_lut, codes);                                              \
+        uint32_t stw[4], ofw[4];                                                                            \
+        vst1q_u32(stw, vreinterpretq_u32_u8(st_all));                                                       \
+        vst1q_u32(ofw, vreinterpretq_u32_u8(of_all));                                                       \
+        float32x4_t acc = vdupq_n_f32(0);                                                                   \
+        for (int c2 = 0; c2 < 4; ++c2) {                                                                    \
+            const block_q8_0 * yb = &y[4*ib + c2];                                                                 \
+            const int8x16_t a0 = vld1q_s8(yb->qs);                                                   \
+            const int8x16_t a1 = vld1q_s8(yb->qs + 16);                                             \
+            const int32x4_t sum = q_R_sum_sb(a0, a1);                                    \
+            uint8x16_t m0, m1;                                                                               \
+            { __VA_ARGS__ }                                                                                  \
+            const int32x4_t dot = q_R_dot_sb(m0, m1, a0, a1);                                                \
+            const uint32_t stw_c = stw[c2];                                                                 \
+            const uint32_t ofw_c = ofw[c2];                                                                 \
+            const float dy = d * GGML_CPU_FP16_TO_FP32(yb->d);                                          \
+            acc = q_R_window_acc(dot, sum, acc, stw_c, ofw_c, OFF_MUL, dy);                                           \
+        }                                                                                                   \
+        sumf += vaddvq_f32(acc);                                                                             \
+    }                                                                                                       \
+    *s = sumf;                                                                                              \
+}
+
+Q_RT_VEC_DOT_IMPL(q3_RT, ggml_rt4_off3, 1,
+    q_R_twobits_natural(x[ib].q2 + 8*c2, &m0, &m1);
+    uint8x16_t b0, b1;
+    q_R_onebits_natural(x[ib].q1 + 4*c2, &b0, &b1);
+    m0 = vorrq_u8(m0, vshlq_n_u8(b0, 2));
+    m1 = vorrq_u8(m1, vshlq_n_u8(b1, 2));
+)
+Q_RT_VEC_DOT_IMPL(q4_RT, ggml_rt4_off4, 1,
+    q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
+)
+Q_RT_VEC_DOT_IMPL(q5_RT, ggml_rt4_off5, 1,
+    q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
+    uint8x16_t b0, b1;
+    q_R_onebits_natural(x[ib].qh + 4*c2, &b0, &b1);
+    m0 = vorrq_u8(m0, vshlq_n_u8(b0, 4));
+    m1 = vorrq_u8(m1, vshlq_n_u8(b1, 4));
+)
+Q_RT_VEC_DOT_IMPL(q6_RT, ggml_rt4_nw, 63,
+    q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
+    uint8x16_t f0, f1;
+    q_R_twobits_natural(x[ib].qh + 8*c2, &f0, &f1);
+    m0 = vorrq_u8(m0, vshlq_n_u8(f0, 4));
+    m1 = vorrq_u8(m1, vshlq_n_u8(f1, 4));
+)
+
+#endif // __ARM_FEATURE_DOTPROD

@@ -3,6 +3,7 @@
 #include "llama-model-loader.h"
 #include "llama-ext.h"
 #include "llama-quant.h"
+#include "../ggml/src/ggml-quants.h" // R-family window table (ggml/src is not on the include path)
 
 #include <algorithm>
 #include <array>
@@ -3179,6 +3180,10 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_R:    return GGML_TYPE_Q4_R;
         case LLAMA_FTYPE_MOSTLY_Q5_R:    return GGML_TYPE_Q5_R;
         case LLAMA_FTYPE_MOSTLY_Q6_R:    return GGML_TYPE_Q6_R;
+        case LLAMA_FTYPE_MOSTLY_Q3_RT:   return GGML_TYPE_Q3_RT;
+        case LLAMA_FTYPE_MOSTLY_Q4_RT:   return GGML_TYPE_Q4_RT;
+        case LLAMA_FTYPE_MOSTLY_Q5_RT:   return GGML_TYPE_Q5_RT;
+        case LLAMA_FTYPE_MOSTLY_Q6_RT:   return GGML_TYPE_Q6_RT;
         // Ternary quants
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
@@ -3315,6 +3320,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     gguf_set_kv     (ctx_out.get(), ml.metadata);
     gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
     gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
+
+    // R-family window table: apply the caller's table, then always record the active
+    // table in the output file (models carry their own table, one per model)
+    if (params->rungq_table && !ggml_rt4_table_set(params->rungq_table)) {
+        throw std::runtime_error("invalid rungq table");
+    }
+    {
+        uint8_t rungq_bytes[16];
+        for (int k = 0; k < 16; k++) {
+            rungq_bytes[k] = (uint8_t)((ggml_rt4_pw[k] << 4) | ggml_rt4_nw[k]);
+        }
+        gguf_set_arr_data(ctx_out.get(), "rungq.window_table", GGUF_TYPE_UINT8, rungq_bytes, 16);
+    }
 
     // Remove split metadata
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str());
@@ -3798,7 +3816,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.rungq_table                 =*/ nullptr
     };
 
     return result;
