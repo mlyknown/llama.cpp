@@ -6417,13 +6417,16 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #define R_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
 #endif
 
-// Q4 int8 tile with vpdpbusd but no vpdpbssd: store w + 128 as u8 and correct with 128 * bsum,
-// so the inner loop needs no sign transfer (maddubs cannot take this: 2 * 248 * 127 overflows int16)
-#if defined(R_DPBUSD) && !defined(__AVXVNNIINT8__)
-#define R_Q4_BIASED 1
+// acc + u8 x s8 dot, 4-product groups per int32 lane: vpdpbusd when available, else maddubs + madd.
+// both give the same lane values as long as maddubs does not saturate (u8 payloads <= 124 here)
+static inline __m256i r_dot_us8_acc(const __m256i acc, const __m256i u, const __m256i s, const __m256i ones16) {
+#if defined(R_DPBUSD)
+    UNUSED(ones16);
+    return R_DPBUSD(acc, u, s);
 #else
-#define R_Q4_BIASED 0
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), ones16));
 #endif
+}
 
 // 16 payload bytes -> one byte per value in natural order
 static inline __m256i r_nibbles_natural(const uint8_t * ptr) {
@@ -6469,6 +6472,8 @@ static uint8_t r_nw_lut_6[16];
 
 [[maybe_unused]] static const bool r_luts_ready = [] {
     for (int k = 0; k < 16; k++) {
+        // the Q3/Q4 int8 gemm tiles hold w + 64 in u8: needs |w| <= 15 * 4
+        GGML_ASSERT(kR4pw[k] <= 4 && kR4nw[k] <= 4);
         r_step_lut[k]  = kR4pw[k] + kR4nw[k];
         r_off_lut_3[k] = 7 * kR4nw[k];
         r_off_lut_4[k] = 15 * kR4nw[k];
@@ -6541,8 +6546,8 @@ struct r_q4_R {
     static __m256i payload(const tile * b, int l, int j, int c2) {
         return r_nibbles_natural(b[l].qs[j] + 16 * c2);
     }    static constexpr int wbytes = 1;
-    // decode one weight row of one block into signed int8: q * step - off
-    // values in [-120, +120] fit int8; the gemm transfers signs to activations (maddubs path)
+    // decode one weight row of one block into biased payload bytes: q * step + (64 - off)
+    // pw, nw <= 4 keep w = q * step - off in [-60, +60], so w + 64 is in [4, 124]
     static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
         for (int c2 = 0; c2 < 4; c2++) {
             const __m256i q = payload(b, l, j, c2);
@@ -6552,16 +6557,11 @@ struct r_q4_R {
             const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
             const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
             const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
-            const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
-                                                _mm256_cvtepu8_epi16(oflo));
-            const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
-                                                _mm256_cvtepu8_epi16(ofhi));
-            // pack 32 int16 to 32 int8: signed saturation is a no-op (values in [-120, +120])
-            __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(d0, d1), 0xD8);
-#if R_Q4_BIASED
-            // flipping the sign bit turns int8 w into uint8 w + 128
-            packed = _mm256_xor_si256(packed, _mm256_set1_epi8((char) 0x80));
-#endif
+            const __m256i d0 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(oflo)));
+            const __m256i d1 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(ofhi)));
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(d0, d1), 0xD8);
             _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
         }
     }
@@ -6879,18 +6879,12 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
     float   * dw_s  = (float   *) ggml_aligned_malloc((size_t) xpass * nb * 4 * sizeof(float));
     // int16 activations for the 2-byte payload path, widened once per (y, l) and reused by every x tile
     __m256i * act16_s = (P::wbytes == 2) ? (__m256i *) ggml_aligned_malloc((size_t) nb * 4 * 128 * 2) : nullptr;
-    // biased Q4 tile: per-lane bias removal -(128 * activation sum) per (l, a), computed once per y
-    constexpr bool q4_biased = P::wbytes == 1 && P::signed_tile && R_Q4_BIASED;
-    __m256i * corr_s = q4_biased ? (__m256i *) ggml_aligned_malloc((size_t) nb * 4 * sizeof(__m256i)) : nullptr;
 
-    if (!dec_s || !dw_s || (P::wbytes == 2 && !act16_s) || (q4_biased && !corr_s)) {
+    if (!dec_s || !dw_s || (P::wbytes == 2 && !act16_s)) {
         ggml_aligned_free(dec_s, (size_t) xpass * nb * rowbytes);
         ggml_aligned_free(dw_s, (size_t) xpass * nb * 4 * sizeof(float));
         if (act16_s) {
             ggml_aligned_free(act16_s, (size_t) nb * 4 * 128 * 2);
-        }
-        if (corr_s) {
-            ggml_aligned_free(corr_s, (size_t) nb * 4 * sizeof(__m256i));
         }
         return false;
     }
@@ -6936,22 +6930,6 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
                 }
             }
 
-#if R_Q4_BIASED
-            if constexpr (q4_biased) {
-                const __m256i k128 = _mm256_set1_epi8((char) 0x80);
-                for (int l = 0; l < nb; l++) {
-                    for (int a = 0; a < 4; a++) {
-                        const __m256i * av = (const __m256i *) a_ptr[l].qs[a];
-                        __m256i bias = _mm256_setzero_si256();
-                        bias = R_DPBUSD(bias, k128, _mm256_loadu_si256(av + 0));
-                        bias = R_DPBUSD(bias, k128, _mm256_loadu_si256(av + 1));
-                        bias = R_DPBUSD(bias, k128, _mm256_loadu_si256(av + 2));
-                        bias = R_DPBUSD(bias, k128, _mm256_loadu_si256(av + 3));
-                        _mm256_store_si256(corr_s + (size_t) l * 4 + a, _mm256_sub_epi32(_mm256_setzero_si256(), bias));
-                    }
-                }
-            }
-#endif
 
             for (int xi = 0; xi < xpn; xi++) {
                 // one activation row at a time: the 8-lane accumulators persist across all
@@ -6967,27 +6945,7 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
                         const uint8_t * dec = dec_s + ((size_t) xi * nb + l) * rowbytes;
                         const float daa = GGML_CPU_FP16_TO_FP32(ab->d[a]);
 
-                        if constexpr (q4_biased) {
-#if R_Q4_BIASED
-                            // Q4 RT: uint8 tile holds w + 128; remove the bias per lane (128 * the lane's
-                            // activation sum), so every lane equals the signed dot and float rounding is unchanged
-                            const __m256i * av = (const __m256i *) ab->qs[a];
-                            const __m256i av0 = _mm256_loadu_si256(av + 0);
-                            const __m256i av1 = _mm256_loadu_si256(av + 1);
-                            const __m256i av2 = _mm256_loadu_si256(av + 2);
-                            const __m256i av3 = _mm256_loadu_si256(av + 3);
-                            const __m256i corr = _mm256_load_si256(corr_s + (size_t) l * 4 + a);
-                            for (int j = 0; j < 4; j++) {
-                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                __m256i dd = corr;
-                                dd = R_DPBUSD(dd, _mm256_loadu_si256(wv + 0), av0);
-                                dd = R_DPBUSD(dd, _mm256_loadu_si256(wv + 1), av1);
-                                dd = R_DPBUSD(dd, _mm256_loadu_si256(wv + 2), av2);
-                                dd = R_DPBUSD(dd, _mm256_loadu_si256(wv + 3), av3);
-                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
-                            }
-#endif
-                        } else if constexpr (P::wbytes == 1 && P::signed_tile) {
+                        if constexpr (P::wbytes == 1 && P::signed_tile) {
                             // Q4 RT: signed int8 tile, transfer weight signs to activations
                             // |w| × sign(w)·a preserves the dot product exactly; no bias correction needed
                             const __m256i * av = (const __m256i *) ab->qs[a];
@@ -7012,14 +6970,14 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
                             const __m256i av3 = _mm256_loadu_si256(av + 3);
                             // the +64 payload bias cancels in the lane sum: subtract a uniform 8 * bsum per lane,
                             // the residuals sum to zero across the 8 lanes, so the correction is exact
-                            const __m256i corr = _mm256_set1_epi32((int) (8 * ab->bsum[a]));
+                            const __m256i corr = _mm256_set1_epi32((int) (-8 * ab->bsum[a]));
                             for (int j = 0; j < 4; j++) {
                                 const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 0), av0), ones16);
-                                const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 1), av1), ones16);
-                                const __m256i d2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 2), av2), ones16);
-                                const __m256i d3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wv + 3), av3), ones16);
-                                const __m256i dd = _mm256_sub_epi32(_mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)), corr);
+                                __m256i dd = corr;
+                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 0), av0, ones16);
+                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 1), av1, ones16);
+                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 2), av2, ones16);
+                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 3), av3, ones16);
                                 accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
                             }
                         } else {
@@ -7067,9 +7025,6 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
     ggml_aligned_free(dw_s, (size_t) xpass * nb * 4 * sizeof(float));
     if (act16_s) {
         ggml_aligned_free(act16_s, (size_t) nb * 4 * 128 * 2);
-    }
-    if (corr_s) {
-        ggml_aligned_free(corr_s, (size_t) nb * 4 * sizeof(__m256i));
     }
     return true;
 }
