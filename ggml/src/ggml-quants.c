@@ -1766,9 +1766,9 @@ static double q_R_eval_block(const float * GGML_RESTRICT xb, double d, int U, ui
     return sse_blk * d * d;
 }
 
-// scale search grid: 129 multipliers, j = 64 is 1.0
+// scale search grid: 129 multipliers, j = 64 is 1.0, range [0.5, 1.25]
 static inline double q_R_mult(int j) {
-    return j < 64 ? 1.0 - (64 - j) / 512.0 : 1.0 + (j - 64) / 256.0;
+    return j < 64 ? 1.0 - (64 - j) / 128.0 : 1.0 + (j - 64) / 256.0;
 }
 
 // encode one block: R:o scale search + full window search per candidate

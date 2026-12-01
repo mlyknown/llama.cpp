@@ -6442,12 +6442,13 @@ static inline __m256i r_bytes_from_bits_32(const uint8_t * x) {
     return _mm256_cmpeq_epi8(bytes, _mm256_set1_epi64x(-1));
 }
 
-// window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-static const uint8_t r_step_lut[16] = {2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 7, 7, 8};
-static const uint8_t r_off_lut_3[16] = {7, 14, 7, 14, 21, 7, 21, 14, 28, 7, 28, 14, 21, 28, 21, 28};
-static const uint8_t r_off_lut_4[16] = {15, 30, 15, 30, 45, 15, 45, 30, 60, 15, 60, 30, 45, 60, 45, 60};
-static const uint8_t r_off_lut_5[16] = {31, 62, 31, 62, 93, 31, 93, 62, 124, 31, 124, 62, 93, 124, 93, 124};
-static const uint8_t r_off_lut_6[16] = {63, 126, 63, 126, 189, 63, 189, 126, 252, 63, 252, 126, 189, 252, 189, 252};
+// window code -> reconstruction slope/intercept: step = pw + nw, offset = U * nw
+// q6 offsets (63*nw, up to 504) overflow uint8: its LUT holds nw and the kernels scale by off_mul
+static const uint8_t r_step_lut[16] = {2, 4, 6, 7, 11, 6, 9, 11, 8, 9, 11, 11, 11, 15, 12, 14};
+static const uint8_t r_off_lut_3[16] = {7, 14, 21, 21, 21, 28, 28, 28, 35, 35, 35, 42, 49, 49, 56, 56};
+static const uint8_t r_off_lut_4[16] = {15, 30, 45, 45, 45, 60, 60, 60, 75, 75, 75, 90, 105, 105, 120, 120};
+static const uint8_t r_off_lut_5[16] = {31, 62, 93, 93, 93, 124, 124, 124, 155, 155, 155, 186, 217, 217, 248, 248};
+static const uint8_t r_nw_lut_6[16]  = {1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8};
 
 // decode the 16 window codes of one row into per-subblock step/offset bytes
 static inline void r_window_decode(const uint8_t * window, const uint8_t * off_lut, __m128i & st16, __m128i & of16) {
@@ -6475,6 +6476,7 @@ static const __m128i r_decsel[8] = {
 struct r_q3_R {
     using tile = block_q3_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_3;
+    static constexpr int off_mul = 1;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i h2 = r_twobits_natural(b[l].q2[j] + 8 * c2);
         const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].q1[j] + 4 * c2), _mm256_set1_epi8(1));
@@ -6504,10 +6506,11 @@ struct r_q3_R {
 struct r_q4_R {
     using tile = block_q4_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_4;
+    static constexpr int off_mul = 1;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         return r_nibbles_natural(b[l].qs[j] + 16 * c2);
-    }    static constexpr int wbytes = 1;
-    // decode one weight row of one block into biased payload bytes: q * step + (64 - off)
+    }    static constexpr int wbytes = 2;
+    // decode one weight row of one block into signed 16-bit payload words: q * step - off
     static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
         for (int c2 = 0; c2 < 4; c2++) {
             const __m256i q = payload(b, l, j, c2);
@@ -6517,12 +6520,12 @@ struct r_q4_R {
             const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
             const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
             const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
-            const __m256i d0 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
-                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(oflo)));
-            const __m256i d1 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
-                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(ofhi)));
-            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(d0, d1), 0xD8);
-            _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
+            const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_cvtepu8_epi16(oflo));
+            const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_cvtepu8_epi16(ofhi));
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64), d0);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 64 + 32), d1);
         }
     }
 
@@ -6531,6 +6534,7 @@ struct r_q4_R {
 struct r_q5_R {
     using tile = block_q5_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_5;
+    static constexpr int off_mul = 1;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].qh[j] + 4 * c2), _mm256_set1_epi8(1));
         return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(b1, 4));
@@ -6558,7 +6562,8 @@ struct r_q5_R {
 
 struct r_q6_R {
     using tile = block_q6_R_4;
-    static constexpr const uint8_t * off_lut = r_off_lut_6;
+    static constexpr const uint8_t * off_lut = r_nw_lut_6;
+    static constexpr int off_mul = 63;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i h2 = r_twobits_natural(b[l].qh[j] + 8 * c2);
         return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(h2, 4));
@@ -6574,9 +6579,9 @@ struct r_q6_R {
             const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
             const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
             const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
-                                                _mm256_cvtepu8_epi16(oflo));
+                                                _mm256_mullo_epi16(_mm256_cvtepu8_epi16(oflo), _mm256_set1_epi16(63)));
             const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
-                                                _mm256_cvtepu8_epi16(ofhi));
+                                                _mm256_mullo_epi16(_mm256_cvtepu8_epi16(ofhi), _mm256_set1_epi16(63)));
             _mm256_storeu_si256((__m256i *) (dst + c2 * 64), d0);
             _mm256_storeu_si256((__m256i *) (dst + c2 * 64 + 32), d1);
         }
@@ -6663,8 +6668,16 @@ static void gemv_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
             for (int j = 0; j < 4; j++) {
                 const __m256i st32lo = _mm256_cvtepu8_epi32(st16[j]);
                 const __m256i st32hi = _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(st16[j], st16[j]));
-                const __m256i of32lo = _mm256_cvtepu8_epi32(of16[j]);
-                const __m256i of32hi = _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(of16[j], of16[j]));
+                __m256i of32lo;
+                __m256i of32hi;
+                if constexpr (P::off_mul == 1) {
+                    of32lo = _mm256_cvtepu8_epi32(of16[j]);
+                    of32hi = _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(of16[j], of16[j]));
+                } else {
+                    const __m256i m = _mm256_set1_epi32(P::off_mul);
+                    of32lo = _mm256_mullo_epi32(_mm256_cvtepu8_epi32(of16[j]), m);
+                    of32hi = _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_unpackhi_epi64(of16[j], of16[j])), m);
+                }
 
                 __m128i d4[4];
                 for (int c2 = 0; c2 < 4; c2++) {
@@ -6802,16 +6815,26 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
                             }
                         } else {
                             const __m256i * a16 = act16_s + ((size_t) l * 4 + a) * 8;
+                            // hoist the widened activations into registers: they are reused by all 4
+                            // weight rows, keeping the inner loop at 8 tile loads instead of 16
+                            const __m256i a0 = _mm256_loadu_si256(a16 + 0);
+                            const __m256i a1 = _mm256_loadu_si256(a16 + 1);
+                            const __m256i a2 = _mm256_loadu_si256(a16 + 2);
+                            const __m256i a3 = _mm256_loadu_si256(a16 + 3);
+                            const __m256i a4 = _mm256_loadu_si256(a16 + 4);
+                            const __m256i a5 = _mm256_loadu_si256(a16 + 5);
+                            const __m256i a6 = _mm256_loadu_si256(a16 + 6);
+                            const __m256i a7 = _mm256_loadu_si256(a16 + 7);
                             for (int j = 0; j < 4; j++) {
                                 const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                const __m256i d0 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 0), _mm256_loadu_si256(a16 + 0));
-                                const __m256i d1 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 1), _mm256_loadu_si256(a16 + 1));
-                                const __m256i d2 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 2), _mm256_loadu_si256(a16 + 2));
-                                const __m256i d3 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 3), _mm256_loadu_si256(a16 + 3));
-                                const __m256i d4 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 4), _mm256_loadu_si256(a16 + 4));
-                                const __m256i d5 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 5), _mm256_loadu_si256(a16 + 5));
-                                const __m256i d6 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 6), _mm256_loadu_si256(a16 + 6));
-                                const __m256i d7 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 7), _mm256_loadu_si256(a16 + 7));
+                                const __m256i d0 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 0), a0);
+                                const __m256i d1 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 1), a1);
+                                const __m256i d2 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 2), a2);
+                                const __m256i d3 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 3), a3);
+                                const __m256i d4 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 4), a4);
+                                const __m256i d5 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 5), a5);
+                                const __m256i d6 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 6), a6);
+                                const __m256i d7 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 7), a7);
                                 const __m256i dd = _mm256_add_epi32(
                                     _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)),
                                     _mm256_add_epi32(_mm256_add_epi32(d4, d5), _mm256_add_epi32(d6, d7)));

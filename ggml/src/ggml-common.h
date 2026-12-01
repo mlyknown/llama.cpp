@@ -552,13 +552,14 @@ GGML_TABLE_BEGIN(uint8_t, kmask_iq2xs, 8)
     1, 2, 4, 8, 16, 32, 64, 128
 GGML_TABLE_END()
 
-// Q4_R window table: code k -> (kR4pw[k], kR4nw[k]), subblock range [-15*nw, 15*pw], step pw+nw
+// Qx_R window table: code k -> (kR4pw[k], kR4nw[k]), subblock range [-U*nw, U*pw], step pw+nw
+// learned p-median table over (pw,nw) in [1,8]; per code (pw<<4)|nw: 11 22 33 43 83 24 54 74 35 45 65 56 47 87 48 68
 GGML_TABLE_BEGIN(uint8_t, kR4pw, 16)
-    1, 1, 2, 2, 1, 3, 2, 3, 1, 4, 2, 4, 3, 3, 4, 4,
+    1, 2, 3, 4, 8, 2, 5, 7, 3, 4, 6, 5, 4, 8, 4, 6,
 GGML_TABLE_END()
 
 GGML_TABLE_BEGIN(uint8_t, kR4nw, 16)
-    1, 2, 1, 2, 3, 1, 3, 2, 4, 1, 4, 2, 3, 4, 3, 4,
+    1, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 7, 7, 8, 8,
 GGML_TABLE_END()
 
 // Q4_R block scale, unsigned E5M3: byte = E*8 + M, value = 2^(E-16) * (1 + M/8), no subnormals
