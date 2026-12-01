@@ -6873,7 +6873,11 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
 
     // decoded weight rows for one x pass: int8 tiles store q * step + (64 - off), int16 tiles q * step - off
     const int rowbytes = 4 * P::wbytes * QK_R;
-    const int xpass = MIN(ntiles_x, MAX(1, 4 * 1024 * 1024 / (nb * rowbytes)));
+    // every y tile re-reads the whole x pass of decoded weights: keep it L2-sized, a larger pass
+    // streams it from L3 and loses ~20-30% (Cascade Lake, n = 4096..11008)
+    const int xpass = MIN(ntiles_x, MAX(1, 512 * 1024 / (nb * rowbytes)));
+    // blocks per L1 chunk: ~8 KiB of decoded weights per tile, re-read by the 4 activation rows
+    const int lchunk = MAX(1, 8 * 1024 / rowbytes);
 
     uint8_t * dec_s = (uint8_t *) ggml_aligned_malloc((size_t) xpass * nb * rowbytes);
     float   * dw_s  = (float   *) ggml_aligned_malloc((size_t) xpass * nb * 4 * sizeof(float));
@@ -6932,86 +6936,102 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
 
 
             for (int xi = 0; xi < xpn; xi++) {
-                // one activation row at a time: the 8-lane accumulators persist across all
-                // blocks and are reduced once per output row, amortizing the reduction
+                // one activation row at a time over a chunk of blocks small enough that the tile's
+                // decoded weights stay in L1 for all 4 rows; the 8-lane accumulators are carried
+                // across chunks (same per-lane summation order) and reduced once per output row
+                __m256 acc_s[4][4]; // [activation_row][weight_row]
                 for (int a = 0; a < 4; a++) {
-                    __m256 accv[4]; // [weight_row], 8 fp lanes of 16-value group partials
                     for (int j = 0; j < 4; j++) {
-                        accv[j] = _mm256_setzero_ps();
+                        acc_s[a][j] = _mm256_setzero_ps();
                     }
-                    for (int l = 0; l < nb; l++) {
-                        const block_q8_Rx4 * ab = &a_ptr[l];
-                        const size_t wbase = ((size_t) xi * nb + l) * 4;
-                        const uint8_t * dec = dec_s + ((size_t) xi * nb + l) * rowbytes;
-                        const float daa = GGML_CPU_FP16_TO_FP32(ab->d[a]);
+                }
+                for (int l0 = 0; l0 < nb; l0 += lchunk) {
+                    const int l1 = MIN(nb, l0 + lchunk);
+                    for (int a = 0; a < 4; a++) {
+                        __m256 accv[4]; // [weight_row], 8 fp lanes of 16-value group partials
+                        for (int j = 0; j < 4; j++) {
+                            accv[j] = acc_s[a][j];
+                        }
+                        for (int l = l0; l < l1; l++) {
+                            const block_q8_Rx4 * ab = &a_ptr[l];
+                            const size_t wbase = ((size_t) xi * nb + l) * 4;
+                            const uint8_t * dec = dec_s + ((size_t) xi * nb + l) * rowbytes;
+                            const float daa = GGML_CPU_FP16_TO_FP32(ab->d[a]);
 
-                        if constexpr (P::wbytes == 1 && P::signed_tile) {
-                            // Q4 RT: signed int8 tile, transfer weight signs to activations
-                            // |w| × sign(w)·a preserves the dot product exactly; no bias correction needed
-                            const __m256i * av = (const __m256i *) ab->qs[a];
-                            const __m256i av0 = _mm256_loadu_si256(av + 0);
-                            const __m256i av1 = _mm256_loadu_si256(av + 1);
-                            const __m256i av2 = _mm256_loadu_si256(av + 2);
-                            const __m256i av3 = _mm256_loadu_si256(av + 3);
-                            for (int j = 0; j < 4; j++) {
-                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                __m256i dd = _mm256_setzero_si256();
-                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 0), av0);
-                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 1), av1);
-                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 2), av2);
-                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 3), av3);
-                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
-                            }
-                        } else if constexpr (P::wbytes == 1) {
-                            const __m256i * av = (const __m256i *) ab->qs[a];
-                            const __m256i av0 = _mm256_loadu_si256(av + 0);
-                            const __m256i av1 = _mm256_loadu_si256(av + 1);
-                            const __m256i av2 = _mm256_loadu_si256(av + 2);
-                            const __m256i av3 = _mm256_loadu_si256(av + 3);
-                            // the +64 payload bias cancels in the lane sum: subtract a uniform 8 * bsum per lane,
-                            // the residuals sum to zero across the 8 lanes, so the correction is exact
-                            const __m256i corr = _mm256_set1_epi32((int) (-8 * ab->bsum[a]));
-                            for (int j = 0; j < 4; j++) {
-                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                __m256i dd = corr;
-                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 0), av0, ones16);
-                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 1), av1, ones16);
-                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 2), av2, ones16);
-                                dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 3), av3, ones16);
-                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
-                            }
-                        } else {
-                            const __m256i * a16 = act16_s + ((size_t) l * 4 + a) * 8;
-                            // hoist the widened activations into registers: they are reused by all 4
-                            // weight rows, keeping the inner loop at 8 tile loads instead of 16
-                            const __m256i a0 = _mm256_loadu_si256(a16 + 0);
-                            const __m256i a1 = _mm256_loadu_si256(a16 + 1);
-                            const __m256i a2 = _mm256_loadu_si256(a16 + 2);
-                            const __m256i a3 = _mm256_loadu_si256(a16 + 3);
-                            const __m256i a4 = _mm256_loadu_si256(a16 + 4);
-                            const __m256i a5 = _mm256_loadu_si256(a16 + 5);
-                            const __m256i a6 = _mm256_loadu_si256(a16 + 6);
-                            const __m256i a7 = _mm256_loadu_si256(a16 + 7);
-                            for (int j = 0; j < 4; j++) {
-                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
-                                const __m256i d0 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 0), a0);
-                                const __m256i d1 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 1), a1);
-                                const __m256i d2 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 2), a2);
-                                const __m256i d3 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 3), a3);
-                                const __m256i d4 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 4), a4);
-                                const __m256i d5 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 5), a5);
-                                const __m256i d6 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 6), a6);
-                                const __m256i d7 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 7), a7);
-                                const __m256i dd = _mm256_add_epi32(
-                                    _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)),
-                                    _mm256_add_epi32(_mm256_add_epi32(d4, d5), _mm256_add_epi32(d6, d7)));
-                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                            if constexpr (P::wbytes == 1 && P::signed_tile) {
+                                // Q4 RT: signed int8 tile, transfer weight signs to activations
+                                // |w| × sign(w)·a preserves the dot product exactly; no bias correction needed
+                                const __m256i * av = (const __m256i *) ab->qs[a];
+                                const __m256i av0 = _mm256_loadu_si256(av + 0);
+                                const __m256i av1 = _mm256_loadu_si256(av + 1);
+                                const __m256i av2 = _mm256_loadu_si256(av + 2);
+                                const __m256i av3 = _mm256_loadu_si256(av + 3);
+                                for (int j = 0; j < 4; j++) {
+                                    const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                    __m256i dd = _mm256_setzero_si256();
+                                    dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 0), av0);
+                                    dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 1), av1);
+                                    dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 2), av2);
+                                    dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 3), av3);
+                                    accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                                }
+                            } else if constexpr (P::wbytes == 1) {
+                                const __m256i * av = (const __m256i *) ab->qs[a];
+                                const __m256i av0 = _mm256_loadu_si256(av + 0);
+                                const __m256i av1 = _mm256_loadu_si256(av + 1);
+                                const __m256i av2 = _mm256_loadu_si256(av + 2);
+                                const __m256i av3 = _mm256_loadu_si256(av + 3);
+                                // the +64 payload bias cancels in the lane sum: subtract a uniform 8 * bsum per lane,
+                                // the residuals sum to zero across the 8 lanes, so the correction is exact
+                                const __m256i corr = _mm256_set1_epi32((int) (-8 * ab->bsum[a]));
+                                for (int j = 0; j < 4; j++) {
+                                    const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                    __m256i dd = corr;
+                                    dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 0), av0, ones16);
+                                    dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 1), av1, ones16);
+                                    dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 2), av2, ones16);
+                                    dd = r_dot_us8_acc(dd, _mm256_loadu_si256(wv + 3), av3, ones16);
+                                    accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                                }
+                            } else {
+                                const __m256i * a16 = act16_s + ((size_t) l * 4 + a) * 8;
+                                // hoist the widened activations into registers: they are reused by all 4
+                                // weight rows, keeping the inner loop at 8 tile loads instead of 16
+                                const __m256i a0 = _mm256_loadu_si256(a16 + 0);
+                                const __m256i a1 = _mm256_loadu_si256(a16 + 1);
+                                const __m256i a2 = _mm256_loadu_si256(a16 + 2);
+                                const __m256i a3 = _mm256_loadu_si256(a16 + 3);
+                                const __m256i a4 = _mm256_loadu_si256(a16 + 4);
+                                const __m256i a5 = _mm256_loadu_si256(a16 + 5);
+                                const __m256i a6 = _mm256_loadu_si256(a16 + 6);
+                                const __m256i a7 = _mm256_loadu_si256(a16 + 7);
+                                for (int j = 0; j < 4; j++) {
+                                    const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                    const __m256i d0 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 0), a0);
+                                    const __m256i d1 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 1), a1);
+                                    const __m256i d2 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 2), a2);
+                                    const __m256i d3 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 3), a3);
+                                    const __m256i d4 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 4), a4);
+                                    const __m256i d5 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 5), a5);
+                                    const __m256i d6 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 6), a6);
+                                    const __m256i d7 = _mm256_madd_epi16(_mm256_loadu_si256(wv + 7), a7);
+                                    const __m256i dd = _mm256_add_epi32(
+                                        _mm256_add_epi32(_mm256_add_epi32(d0, d1), _mm256_add_epi32(d2, d3)),
+                                        _mm256_add_epi32(_mm256_add_epi32(d4, d5), _mm256_add_epi32(d6, d7)));
+                                    accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                                }
                             }
                         }
-                    }
 
+                        for (int j = 0; j < 4; j++) {
+                            acc_s[a][j] = accv[j];
+                        }
+                    }
+                }
+
+                for (int a = 0; a < 4; a++) {
                     for (int j = 0; j < 4; j++) {
-                        const __m256 h = _mm256_hadd_ps(accv[j], accv[j]);
+                        const __m256 h = _mm256_hadd_ps(acc_s[a][j], acc_s[a][j]);
                         const __m128 p = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
                         const __m128 q = _mm_hadd_ps(p, p);
                         s[(y * 4 + a) * bs + (xp + xi) * 4 + j] = _mm_cvtss_f32(q);
