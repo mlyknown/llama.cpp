@@ -1671,8 +1671,8 @@ void ggml_vec_dot_q4_RT_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             for (int is = 0; is < 4; ++is) {
                 const int k  = 4*jb + is;
                 const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
-                const int step = ggml_rt3_pw[code] + ggml_rt3_nw[code];
-                const int off  = 15 * ggml_rt3_nw[code];
+                const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+                const int off  = 15 * ggml_rt4_nw[code];
 
                 int dot = 0, sy = 0;
                 for (int j = 0; j < 8; ++j) {
@@ -1765,8 +1765,8 @@ void ggml_vec_dot_q6_RT_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             for (int is = 0; is < 4; ++is) {
                 const int k  = 4*jb + is;
                 const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
-                const int step = ggml_rt5_pw[code] + ggml_rt5_nw[code];
-                const int off  = 63 * ggml_rt5_nw[code];
+                const int step = ggml_rt6_pw[code] + ggml_rt6_nw[code];
+                const int off  = 63 * ggml_rt6_nw[code];
 
                 int dot = 0, sy = 0;
                 for (int j = 0; j < 8; ++j) {
