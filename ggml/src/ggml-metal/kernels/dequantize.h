@@ -470,6 +470,33 @@ static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q
                  : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)), uchar((q[j+4+k] >> 4) | ((q[j-0+k] & 0xc0) >> 2))};
 }
 
+// Qx_R block scale, unsigned E5M3: 2^(E-16) * (1 + M/8)
+static inline float q_R_scale_f(uchar s) {
+    return as_type<float>((uint(s >> 3) + 111u) << 23 | uint(s & 7) << 20);
+}
+
+// 16 consecutive values (subblocks 2*il and 2*il + 1) of a Q4_R block: (q * (pw + nw) - 15 * nw) * d
+template <typename type4x4>
+void dequantize_q4_R(device const block_q4_R * xb, short il, thread type4x4 & reg) {
+    const float d = q_R_scale_f(xb->scale);
+    const uchar w = xb->window[il];
+    const uchar c0 = w & 0xF;
+    const uchar c1 = w >> 4;
+    const float st0 = d * (kR4pw[c0] + kR4nw[c0]);
+    const float st1 = d * (kR4pw[c1] + kR4nw[c1]);
+    const float of0 = d * 15.0f * kR4nw[c0];
+    const float of1 = d * 15.0f * kR4nw[c1];
+
+    device const uchar * q = xb->qs + 8 * il;
+    FOR_UNROLL (short i = 0; i < 8; ++i) {
+        const uchar v  = q[i];
+        const float st = i < 4 ? st0 : st1;
+        const float of = i < 4 ? of0 : of1;
+        reg[i/2][2*(i%2) + 0] = (typename value_type<type4x4>::type) (st * (v & 0xF) - of);
+        reg[i/2][2*(i%2) + 1] = (typename value_type<type4x4>::type) (st * (v >>  4) - of);
+    }
+}
+
 template <typename type4x4>
 void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & reg) {
     device const uchar * q = xb->qs;
