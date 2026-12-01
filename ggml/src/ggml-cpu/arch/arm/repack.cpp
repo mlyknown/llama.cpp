@@ -1,6 +1,7 @@
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
+#include "ggml-quants.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-impl.h"
@@ -6038,18 +6039,28 @@ static int8_t r_q4_dec[16][16];
 }();
 
 // row j, values 16*i .. 16*i+15 (subblocks 2i and 2i+1) -> int8 weights
-static inline int8x16_t r_q4_decode16(const block_q4_R_4 & b, int j, int i) {
+static inline int8x16_t r_q4_decode16(const block_q4_R_4 & b, int j, int i, const int8_t (*dec)[16]) {
     const uint8x8_t   w = vld1_u8(b.qs[j] + 8 * i);
     const uint8x8x2_t z = vzip_u8(vand_u8(w, vdup_n_u8(0xF)), vshr_n_u8(w, 4));
     const uint8x16_t  q = vorrq_u8(vcombine_u8(z.val[0], z.val[1]), vcombine_u8(vdup_n_u8(0), vdup_n_u8(16)));
     const uint8_t     c = b.window[j][i];
-    const int8x16x2_t t = { vld1q_s8(r_q4_dec[c & 0xF]), vld1q_s8(r_q4_dec[c >> 4]) };
+    const int8x16x2_t t = { vld1q_s8(dec[c & 0xF]), vld1q_s8(dec[c >> 4]) };
     return vqtbl2q_s8(t, q);
+}
+
+// Q4_RT decode table from the model's window table (pw, nw <= 8 is checked when it is loaded)
+static void r_q4rt_dec_build(int8_t dec[16][16]) {
+    for (int c = 0; c < 16; c++) {
+        for (int q = 0; q < 16; q++) {
+            dec[c][q] = (int8_t) (q * ggml_rt4_step[c] - ggml_rt4_off[c]);
+        }
+    }
 }
 #endif
 
-void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+static void r_q4_gemv_neon(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc,
+                           const int8_t (*dec)[16]) {
     const int nb = n / QK_R;
     const int ncols_interleaved = 4;
 
@@ -6076,7 +6087,7 @@ void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const vo
             for (int i = 0; i < 8; i++) {
                 const int8x16_t a = vld1q_s8(aq + 16 * i);
                 for (int j = 0; j < 4; j++) {
-                    acc[j] = vdotq_s32(acc[j], r_q4_decode16(b, j, i), a);
+                    acc[j] = vdotq_s32(acc[j], r_q4_decode16(b, j, i, dec), a);
                 }
             }
             const int32x4_t part = vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
@@ -6093,10 +6104,27 @@ void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
         vst1q_f32(s + x * ncols_interleaved, sumf);
     }
+}
+#endif
+
+void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    r_q4_gemv_neon(n, s, bs, vx, vy, nr, nc, r_q4_dec);
     return;
 #endif
 
     ggml_gemv_q4_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_q4_RT_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    int8_t dec[16][16];
+    r_q4rt_dec_build(dec);
+    r_q4_gemv_neon(n, s, bs, vx, vy, nr, nc, dec);
+    return;
+#endif
+
+    ggml_gemv_q4_RT_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
@@ -6167,8 +6195,9 @@ static inline void r_q4_gemm_tile(int nb, const int8_t * act, const float * da_s
 }
 #endif
 
-void ggml_gemm_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+static void r_q4_gemm_neon(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc,
+                           const int8_t (*dec)[16]) {
     const int nb = n / QK_R;
     const int ncols_interleaved = 4;
     const int nrows_interleaved = 4;
@@ -6213,8 +6242,8 @@ void ggml_gemm_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const vo
                 }
                 for (int p = 0; p < 2; p++) {
                     for (int i = 0; i < 8; i++) {
-                        const int64x2_t w0 = vreinterpretq_s64_s8(r_q4_decode16(b, 2 * p,     i));
-                        const int64x2_t w1 = vreinterpretq_s64_s8(r_q4_decode16(b, 2 * p + 1, i));
+                        const int64x2_t w0 = vreinterpretq_s64_s8(r_q4_decode16(b, 2 * p,     i, dec));
+                        const int64x2_t w1 = vreinterpretq_s64_s8(r_q4_decode16(b, 2 * p + 1, i, dec));
                         vst1q_s8(dst + (p * 16 + 2 * i)     * 16, vreinterpretq_s8_s64(vzip1q_s64(w0, w1)));
                         vst1q_s8(dst + (p * 16 + 2 * i + 1) * 16, vreinterpretq_s8_s64(vzip2q_s64(w0, w1)));
                     }
@@ -6248,8 +6277,195 @@ void ggml_gemm_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const vo
             }
         }
     }
+}
+#endif
+
+void ggml_gemm_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    r_q4_gemm_neon(n, s, bs, vx, vy, nr, nc, r_q4_dec);
     return;
 #endif
 
     ggml_gemm_q4_R_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
 }
+
+void ggml_gemm_q4_RT_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    int8_t dec[16][16];
+    r_q4rt_dec_build(dec);
+    r_q4_gemm_neon(n, s, bs, vx, vy, nr, nc, dec);
+    return;
+#endif
+
+    ggml_gemm_q4_RT_4x4_q8_R_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SME2 gemm for Q4_R / Q4_RT tiles.
+//
+// Weights are decoded once per pass to exact int8 (|w| <= 120) in 16-row stripes laid out for the
+// 4-way int8 SMOPA: [n/4 groups][16 rows][4 values]. Activations are the q8_R blocks of the NEON
+// path, re-laid out per 32 rows: [n/4][32 rows][4] (+ the per-block scales). ZA0/ZA1 accumulate a
+// 16 x 32 int32 tile over one 128-value block; at the block end the columns are read out, converted
+// and accumulated with the scales dw * da into the fp32 accumulators held in the other half of ZA
+// (array vectors 4i+2, 4i+3). One SME unit is shared by a core cluster, so the caller runs this on
+// one thread and leaves the other threads on the NEON kernels.
+// ---------------------------------------------------------------------------------------------
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_MATMUL_INT8)
+#include <arm_sme.h>
+
+static inline int r_sme_pad32(int nr) { return (nr + 31) & ~31; }
+
+size_t ggml_q4_R_sme_act_size(int n, int nr) {
+    const size_t nr32 = (size_t) r_sme_pad32(nr);
+    return nr32 * n + nr32 * (n / QK_R) * sizeof(float);
+}
+
+// 4x4 transpose of 32-bit lanes: in[r] = 4 consecutive 4-value groups of row r -> out[g] = group g of rows 0..3
+static inline void r_sme_tr4(uint32x4_t v0, uint32x4_t v1, uint32x4_t v2, uint32x4_t v3, uint32x4_t * o) {
+    const uint32x4x2_t a = vtrnq_u32(v0, v1);
+    const uint32x4x2_t b = vtrnq_u32(v2, v3);
+    o[0] = vcombine_u32(vget_low_u32(a.val[0]),  vget_low_u32(b.val[0]));
+    o[1] = vcombine_u32(vget_low_u32(a.val[1]),  vget_low_u32(b.val[1]));
+    o[2] = vcombine_u32(vget_high_u32(a.val[0]), vget_high_u32(b.val[0]));
+    o[3] = vcombine_u32(vget_high_u32(a.val[1]), vget_high_u32(b.val[1]));
+}
+
+void ggml_q4_R_sme_pack_act(int n, const void * GGML_RESTRICT vy4, int y, void * GGML_RESTRICT panel, int nr) {
+    const int nb = n / QK_R;
+    const int t0 = 4 * y;
+    const int p  = t0 / 32;
+    const int c  = t0 % 32;
+
+    const block_q8_Rx4 * a  = (const block_q8_Rx4 *) vy4;
+    int8_t             * qs = (int8_t *) panel + (size_t) p * (n / 4) * 128 + c * 4;
+    float              * da = (float *) ((int8_t *) panel + (size_t) r_sme_pad32(nr) * n) + (size_t) p * nb * 32 + c;
+
+    for (int l = 0; l < nb; l++) {
+        vst1q_f32(da + l * 32, vcvt_f32_f16(vld1_f16((const __fp16 *) a[l].d)));
+        for (int v = 0; v < 8; v++) {
+            uint32x4_t o[4];
+            r_sme_tr4(vreinterpretq_u32_s8(vld1q_s8(a[l].qs[0] + 16 * v)), vreinterpretq_u32_s8(vld1q_s8(a[l].qs[1] + 16 * v)),
+                      vreinterpretq_u32_s8(vld1q_s8(a[l].qs[2] + 16 * v)), vreinterpretq_u32_s8(vld1q_s8(a[l].qs[3] + 16 * v)), o);
+            for (int g = 0; g < 4; g++) {
+                vst1q_u32((uint32_t *) (qs + (size_t) (l * 32 + 4 * v + g) * 128), o[g]);
+            }
+        }
+    }
+}
+
+// 4 consecutive 4-row tiles (16 rows) -> int8 stripe [n/4][16][4] and the row scales [nb][16]
+static void r_sme_decode_stripe(int nb, const block_q4_R_4 * GGML_RESTRICT b0, const int8_t (*dec)[16], int8_t * GGML_RESTRICT ws, float * GGML_RESTRICT dws) {
+    for (int tt = 0; tt < 4; tt++) {
+        const block_q4_R_4 * bt = b0 + (size_t) tt * nb;
+        for (int l = 0; l < nb; l++) {
+            const block_q4_R_4 & b = bt[l];
+            for (int j = 0; j < 4; j++) {
+                dws[l * 16 + tt * 4 + j] = q4_R_scale_decode(b.scale[j]);
+            }
+            for (int i = 0; i < 8; i++) {
+                uint32x4_t o[4];
+                r_sme_tr4(vreinterpretq_u32_s8(r_q4_decode16(b, 0, i, dec)), vreinterpretq_u32_s8(r_q4_decode16(b, 1, i, dec)),
+                          vreinterpretq_u32_s8(r_q4_decode16(b, 2, i, dec)), vreinterpretq_u32_s8(r_q4_decode16(b, 3, i, dec)), o);
+                for (int g = 0; g < 4; g++) {
+                    vst1q_u32((uint32_t *) (ws + (size_t) (l * 32 + 4 * i + g) * 64 + tt * 16), o[g]);
+                }
+            }
+        }
+    }
+}
+
+// one 16-row stripe x all activation rows; s points at the stripe's first output column
+__arm_locally_streaming __arm_new("za")
+static void r_sme_stripe(int n, float * s, size_t bs, const int8_t * ws, const float * dws, const int8_t * act, const float * da_all, int nr) {
+    const int nb = n / QK_R;
+    const svbool_t  pg  = svptrue_b8();
+    const svbool_t  p32 = svptrue_b32();
+    const svcount_t pn  = svptrue_c8();
+
+    for (int p = 0; p * 32 < nr; p++) {
+        const int8_t * ap = act + (size_t) p * (n / 4) * 128;
+        const int8_t * wp = ws;
+        const float  * dp = da_all + (size_t) p * nb * 32;
+
+        svzero_za();
+        for (int l = 0; l < nb; l++) {
+            for (int g = 0; g < 32; g += 2) {
+                const svint8_t   w0 = svld1_s8(pg, wp);
+                const svint8_t   w1 = svld1_s8(pg, wp + 64);
+                const svint8x4_t a  = svld1_s8_x4(pn, ap);
+                svmopa_za32_s8_m(0, pg, pg, w0, svget4(a, 0));
+                svmopa_za32_s8_m(1, pg, pg, w0, svget4(a, 1));
+                svmopa_za32_s8_m(0, pg, pg, w1, svget4(a, 2));
+                svmopa_za32_s8_m(1, pg, pg, w1, svget4(a, 3));
+                wp += 128;
+                ap += 256;
+            }
+            const svfloat32_t dv = svld1_f32(p32, dws + l * 16);
+            const float     * d  = dp + l * 32;
+            for (int j = 0; j < 16; j += 4) {
+                const svfloat32x4_t s0 = svcreate4(svmul_n_f32_x(p32, dv, d[j]),      svmul_n_f32_x(p32, dv, d[j + 1]),
+                                                   svmul_n_f32_x(p32, dv, d[j + 2]),  svmul_n_f32_x(p32, dv, d[j + 3]));
+                const svfloat32x4_t s1 = svcreate4(svmul_n_f32_x(p32, dv, d[16 + j]), svmul_n_f32_x(p32, dv, d[17 + j]),
+                                                   svmul_n_f32_x(p32, dv, d[18 + j]), svmul_n_f32_x(p32, dv, d[19 + j]));
+                svmla_za32_f32_vg1x4(2 + j, svcvt_f32_s32_x4(svread_ver_za32_s32_vg4(0, j)), s0);
+                svmla_za32_f32_vg1x4(3 + j, svcvt_f32_s32_x4(svread_ver_za32_s32_vg4(1, j)), s1);
+            }
+            svzero_mask_za(0x33);
+        }
+
+        // column c of the 32-row panel is activation row 32p + c: 16 contiguous outputs
+        for (int j = 0; j < 16; j += 4) {
+            const svfloat32x4_t f0 = svread_za32_f32_vg1x4(2 + j);
+            const svfloat32x4_t f1 = svread_za32_f32_vg1x4(3 + j);
+            const int c0 = p * 32 + j;
+            const int c1 = c0 + 16;
+            if (c0 + 0 < nr) svst1_f32(p32, s + (size_t) (c0 + 0) * bs, svget4(f0, 0));
+            if (c0 + 1 < nr) svst1_f32(p32, s + (size_t) (c0 + 1) * bs, svget4(f0, 1));
+            if (c0 + 2 < nr) svst1_f32(p32, s + (size_t) (c0 + 2) * bs, svget4(f0, 2));
+            if (c0 + 3 < nr) svst1_f32(p32, s + (size_t) (c0 + 3) * bs, svget4(f0, 3));
+            if (c1 + 0 < nr) svst1_f32(p32, s + (size_t) (c1 + 0) * bs, svget4(f1, 0));
+            if (c1 + 1 < nr) svst1_f32(p32, s + (size_t) (c1 + 1) * bs, svget4(f1, 1));
+            if (c1 + 2 < nr) svst1_f32(p32, s + (size_t) (c1 + 2) * bs, svget4(f1, 2));
+            if (c1 + 3 < nr) svst1_f32(p32, s + (size_t) (c1 + 3) * bs, svget4(f1, 3));
+        }
+    }
+}
+
+void ggml_gemm_q4_R_sme(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT panel, int nr, int nc, int rt) {
+    assert(n % QK_R == 0);
+    assert(nc % 16 == 0);
+    assert(nr % 4 == 0);
+
+    const int nb = n / QK_R;
+    int8_t rt_dec[16][16];
+    if (rt) {
+        r_q4rt_dec_build(rt_dec);
+    }
+    const int8_t (*dec)[16] = rt ? rt_dec : r_q4_dec;
+
+    const int8_t * act = (const int8_t *) panel;
+    const float  * da  = (const float *) (act + (size_t) r_sme_pad32(nr) * n);
+
+    // decode ~1 MiB of stripes ahead: SME loads of lines a NEON core has just written (still dirty
+    // in its L1) are slow, a larger pass has left L1 by the time the SME unit reads it
+    const int nstripe = nc / 16;
+    const int chs     = std::max(1, (1024 * 1024) / (16 * n));
+
+    static thread_local std::vector<int8_t> ws_buf;
+    static thread_local std::vector<float>  dws_buf;
+    ws_buf.resize((size_t) chs * 16 * n);
+    dws_buf.resize((size_t) chs * nb * 16);
+
+    const block_q4_R_4 * b_start = (const block_q4_R_4 *) vx;
+    for (int s0 = 0; s0 < nstripe; s0 += chs) {
+        const int sn = std::min(chs, nstripe - s0);
+        for (int k = 0; k < sn; k++) {
+            r_sme_decode_stripe(nb, b_start + (size_t) (s0 + k) * 4 * nb, dec, ws_buf.data() + (size_t) k * 16 * n, dws_buf.data() + (size_t) k * nb * 16);
+        }
+        for (int k = 0; k < sn; k++) {
+            r_sme_stripe(n, s + (size_t) (s0 + k) * 16, bs, ws_buf.data() + (size_t) k * 16 * n, dws_buf.data() + (size_t) k * nb * 16, act, da, nr);
+        }
+    }
+}
+#endif

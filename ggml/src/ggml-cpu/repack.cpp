@@ -1,6 +1,7 @@
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
+#include "ggml-quants.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-impl.h"
@@ -15,6 +16,10 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstdlib>
+#include <atomic>
+#include <new>
+#include <type_traits>
 
 #include "repack.h"
 
@@ -4292,8 +4297,23 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
 }
 
 
+// fixed R window table as per-code step and offset: w = q * step[code] - off[code]
+struct q4_R_step_off { uint8_t step[16], off[16]; };
+static const q4_R_step_off & q4_R_tab() {
+    static const q4_R_step_off t = [] {
+        q4_R_step_off r;
+        for (int c = 0; c < 16; c++) {
+            r.step[c] = (uint8_t) (kR4pw[c] + kR4nw[c]);
+            r.off[c]  = (uint8_t) (15 * kR4nw[c]);
+        }
+        return r;
+    }();
+    return t;
+}
+
 // Generic GEMV: 4 weight rows x 1 activation row
-void ggml_gemv_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+static void q4_R_gemv_generic_tab(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc,
+                                    const uint8_t * stp, const uint8_t * ofs) {
     const int nb = n / QK_R;
     const int ncols_interleaved = 4;
 
@@ -4331,8 +4351,8 @@ void ggml_gemv_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, 
                     const int code = (k % 2 == 0) ?
                         (b_ptr[l].window[j][k / 2] & 0xF) :
                         (b_ptr[l].window[j][k / 2] >> 4);
-                    const int step = kR4pw[code] + kR4nw[code];
-                    const int off  = 15 * kR4nw[code];
+                    const int step = stp[code];
+                    const int off  = ofs[code];
 
                     int dot = 0;
                     for (int v = 0; v < 8; v++) {
@@ -4357,9 +4377,19 @@ void ggml_gemv_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     }
 }
 
+void ggml_gemv_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    q4_R_gemv_generic_tab(n, s, bs, vx, vy, nr, nc, q4_R_tab().step, q4_R_tab().off);
+}
+
+// Q4_RT: same tiles, the window codes index the model's table
+void ggml_gemv_q4_RT_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    q4_R_gemv_generic_tab(n, s, bs, vx, vy, nr, nc, ggml_rt4_step, ggml_rt4_off);
+}
+
 // Generic GEMM: 4 weight rows x 4 activation rows
 // Activations are in block_q8_0x4 interleaved layout produced by ggml_quantize_mat_q8_0_4x4
-void ggml_gemm_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+static void q4_R_gemm_generic_tab(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc,
+                                    const uint8_t * stp, const uint8_t * ofs) {
     const int nb  = n / QK_R;
     const int ncols_interleaved = 4;
     const int nrows_interleaved = 4;
@@ -4408,8 +4438,8 @@ void ggml_gemm_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, 
                         const int code = (k % 2 == 0) ?
                             (b_ptr[l].window[j][k / 2] & 0xF) :
                             (b_ptr[l].window[j][k / 2] >> 4);
-                        const int step = kR4pw[code] + kR4nw[code];
-                        const int off  = 15 * kR4nw[code];
+                        const int step = stp[code];
+                        const int off  = ofs[code];
 
                         for (int a = 0; a < 4; a++) {
                             int dot = 0;
@@ -4439,6 +4469,15 @@ void ggml_gemm_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             }
         }
     }
+}
+
+void ggml_gemm_q4_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    q4_R_gemm_generic_tab(n, s, bs, vx, vy, nr, nc, q4_R_tab().step, q4_R_tab().off);
+}
+
+// Q4_RT: same tiles, the window codes index the model's table
+void ggml_gemm_q4_RT_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    q4_R_gemm_generic_tab(n, s, bs, vx, vy, nr, nc, ggml_rt4_step, ggml_rt4_off);
 }
 
 // Generic GEMV: 4 weight rows x 1 activation row
@@ -4891,7 +4930,7 @@ void ggml_gemm_q3_R_4x4_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 }
 
 static int repack_q4_R_to_q4_R_4(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
-    GGML_ASSERT(t->type == GGML_TYPE_Q4_R);
+    GGML_ASSERT(t->type == GGML_TYPE_Q4_R || t->type == GGML_TYPE_Q4_RT);
     constexpr int nrows_interleaved = 4;
 
     block_q4_R_4 * dst = (block_q4_R_4 *) t->data;
@@ -5043,6 +5082,10 @@ template <> int repack<block_q4_R, 4, 4>(struct ggml_tensor * t, const void * da
     return repack_q4_R_to_q4_R_4(t, data, data_size);
 }
 
+template <> int repack<block_q4_RT_tag, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_q4_R_to_q4_R_4(t, data, data_size);
+}
+
 template <> int repack<block_q3_R, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q3_R_to_q3_R_4(t, data, data_size);
 }
@@ -5152,6 +5195,10 @@ void gemv(int, float *, size_t, const void *, const void *, int, int);
 
 template <> void gemv<block_q4_R, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_R_4x4_q8_R(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<block_q4_RT_tag, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q4_RT_4x4_q8_R(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemv<block_q3_R, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -5273,6 +5320,10 @@ void gemm(int, float *, size_t, const void *, const void *, int, int);
 
 template <> void gemm<block_q4_R, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_R_4x4_q8_R(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_q4_RT_tag, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q4_RT_4x4_q8_R(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemm<block_q3_R, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -5399,6 +5450,10 @@ template <> void repack_quantize_mat<block_q4_R, 4, GGML_TYPE_Q8_0>(const float 
     ggml_quantize_mat_q8_R_4x4(x, vy, n_per_row);
 }
 
+template <> void repack_quantize_mat<block_q4_RT_tag, 4, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t, int64_t n_per_row) {
+    ggml_quantize_mat_q8_R_4x4(x, vy, n_per_row);
+}
+
 template <> void repack_quantize_mat<block_q3_R, 4, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t, int64_t n_per_row) {
     ggml_quantize_mat_q8_R_4x4(x, vy, n_per_row);
 }
@@ -5421,6 +5476,10 @@ template <> void repack_quantize_row<block_q4_R, GGML_TYPE_Q8_0>(const float * G
     quantize_row_q8_R(x, vy, k);
 }
 
+template <> void repack_quantize_row<block_q4_RT_tag, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_q8_R(x, vy, k);
+}
+
 template <> void repack_quantize_row<block_q3_R, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     quantize_row_q8_R(x, vy, k);
 }
@@ -5432,6 +5491,17 @@ template <> void repack_quantize_row<block_q5_R, GGML_TYPE_Q8_0>(const float * G
 template <> void repack_quantize_row<block_q6_R, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     quantize_row_q8_R(x, vy, k);
 }
+
+#if defined(GGML_REPACK_Q4_R_SME)
+// GGML_Q4R_SME=0 keeps Q4_R / Q4_RT batches on NEON, =2 leaves them to the SME thread alone
+static int q4_R_sme_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_Q4R_SME");
+        return e ? atoi(e) : 1;
+    }();
+    return mode;
+}
+#endif
 
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
@@ -5446,6 +5516,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             case GGML_OP_MUL_MAT:
                 {
                     size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
+#if defined(GGML_REPACK_Q4_R_SME)
+                    if (use_sme(op)) {
+                        // + the row claim counter and the SMOPA activation panel
+                        size = GGML_PAD(size, 64) + 64 + ggml_q4_R_sme_act_size(op->src[1]->ne[0], op->src[1]->ne[1]);
+                    }
+#endif
                     return true;
                 }
             case GGML_OP_MUL_MAT_ID:
@@ -5468,6 +5544,79 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
         return false;
     }
+
+    // Q4_R / Q4_RT prompt batches: one thread drives the SME unit, the others stay on NEON
+    static bool use_sme(const struct ggml_tensor * op) {
+#if defined(GGML_REPACK_Q4_R_SME)
+        if constexpr (std::is_same<BLOC_TYPE, block_q4_R>::value || std::is_same<BLOC_TYPE, block_q4_RT_tag>::value) {
+            return op->op == GGML_OP_MUL_MAT && q4_R_sme_mode() != 0 && !ggml_is_numa() &&
+                   op->src[1]->ne[1] >= 32 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 && op->src[0]->ne[2] == 1;
+        }
+#endif
+        GGML_UNUSED(op);
+        return false;
+    }
+
+#if defined(GGML_REPACK_Q4_R_SME)
+    // rows are claimed in 16-row units from both ends of one counter (low 32 bits: front, high: back):
+    // the SME thread takes ~256-row passes from the front, the NEON threads single units from the back
+    void forward_mul_mat_sme(ggml_compute_params * params, ggml_tensor * op, std::atomic<uint64_t> * units, const void * panel) {
+        const ggml_tensor * src0 = op->src[0];
+        ggml_tensor *       dst  = op;
+
+        const int64_t ne00 = src0->ne[0];
+        const int64_t ne01 = src0->ne[1];
+        const int64_t ne11 = op->src[1]->ne[1];
+        const int64_t nr4  = ne11 - ne11 % 4;
+        const size_t  nb01 = src0->nb[1];
+        const size_t  nb1  = dst->nb[1];
+        const size_t  nbw1 = ggml_row_size(PARAM_TYPE, ne00);
+
+        auto claim = [units](bool front, int64_t want, int64_t & u0, int64_t & u1) {
+            uint64_t cur = units->load(std::memory_order_relaxed);
+            for (;;) {
+                const int64_t f = (int64_t) (cur & 0xffffffffu);
+                const int64_t b = (int64_t) (cur >> 32);
+                if (f >= b) {
+                    return false;
+                }
+                const int64_t take = std::min(want, b - f);
+                const uint64_t nxt = front ? ((uint64_t) b << 32) | (uint64_t) (f + take) : ((uint64_t) (b - take) << 32) | (uint64_t) f;
+                if (units->compare_exchange_weak(cur, nxt, std::memory_order_relaxed)) {
+                    u0 = front ? f : b - take;
+                    u1 = front ? f + take : b;
+                    return true;
+                }
+            }
+        };
+
+        int64_t u0, u1;
+        if (params->ith == 0) {
+            const int64_t want = std::max<int64_t>(1, 256 * 4096 / ne00 / 16);
+            while (claim(true, want, u0, u1)) {
+                const int64_t r0 = u0 * 16;
+                const int64_t r1 = std::min(u1 * 16, ne01);
+                const int64_t rf = r0 + (r1 - r0) / 16 * 16;
+                if (rf > r0) {
+                    ggml_gemm_q4_R_sme(ne00, (float *) dst->data + r0, nb1 / sizeof(float), (const char *) src0->data + r0 * nb01, panel,
+                                       nr4, rf - r0, std::is_same<BLOC_TYPE, block_q4_RT_tag>::value);
+                    for (int64_t i = nr4; i < ne11; i++) {
+                        gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) ((char *) dst->data + i * nb1) + r0, ne01,
+                                                                         (const char *) src0->data + r0 * nb01,
+                                                                         (const char *) params->wdata + i * nbw1, 1, rf - r0);
+                    }
+                }
+                if (rf < r1) {
+                    forward_mul_mat_one_chunk(params, dst, rf, r1, 0, ne11);
+                }
+            }
+        } else if (q4_R_sme_mode() != 2) {
+            while (claim(false, 1, u0, u1)) {
+                forward_mul_mat_one_chunk(params, dst, u0 * 16, std::min(u1 * 16, ne01), 0, ne11);
+            }
+        }
+    }
+#endif
 
     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
         switch (op->op) {
@@ -5573,6 +5722,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         const ggml_from_float_t from_float = repack_quantize_row<BLOC_TYPE, PARAM_TYPE>;
 
+        const bool sme = use_sme(op);
+#if defined(GGML_REPACK_Q4_R_SME)
+        std::atomic<uint64_t> * sme_units = nullptr;
+        void *                  sme_panel = nullptr;
+        if (sme) {
+            char * p  = wdata + GGML_PAD(nbw2 * ne12, 64);
+            sme_units = (std::atomic<uint64_t> *) p;
+            sme_panel = p + 64;
+        }
+#endif
+
         // INFO: Quantization is done in planes to avoid extra complexity in chunking.
         // Flattening dimensions not multiple of INTER_SIZE would require extra handling depending on how
         // the planes are broadcast.
@@ -5583,6 +5743,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
                 repack_quantize_mat<BLOC_TYPE, INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
                                                             (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
+#if defined(GGML_REPACK_Q4_R_SME)
+                if (sme) {
+                    ggml_q4_R_sme_pack_act(ne10, wdata_ptr + i11 * nbw1, i11 / 4, sme_panel, ne11 - ne11 % 4);
+                }
+#endif
             }
 
             const int64_t i11_processed = ne11 - ne11 % 4;
@@ -5630,9 +5795,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         if (ith == 0) {
             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
             ggml_threadpool_chunk_set(params->threadpool, nth);
+#if defined(GGML_REPACK_Q4_R_SME)
+            if (sme) {
+                new (sme_units) std::atomic<uint64_t>((uint64_t) ((nr0 + 15) / 16) << 32);
+            }
+#endif
         }
 
         ggml_barrier(params->threadpool);
+
+#if defined(GGML_REPACK_Q4_R_SME)
+        if (sme) {
+            forward_mul_mat_sme(params, op, sme_units, sme_panel);
+            return;
+        }
+#endif
+        GGML_UNUSED(sme);
 
         // The first chunk comes from our thread_id, the rest will get auto-assigned.
         int current_chunk = ith;
@@ -5820,6 +5998,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
 
     // instance for Q4
     static const ggml::cpu::repack::tensor_traits<block_q4_R, 4, 4, GGML_TYPE_Q8_0> q4_R_4x4_q8_0;
+#if defined(__aarch64__)
+    static const ggml::cpu::repack::tensor_traits<block_q4_RT_tag, 4, 4, GGML_TYPE_Q8_0> q4_RT_4x4_q8_0;
+#endif
     static const ggml::cpu::repack::tensor_traits<block_q3_R, 4, 4, GGML_TYPE_Q8_0> q3_R_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q5_R, 4, 4, GGML_TYPE_Q8_0> q5_R_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q6_R, 4, 4, GGML_TYPE_Q8_0> q6_R_4x4_q8_0;
@@ -5871,6 +6052,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         if (cur->ne[1] % 4 == 0) {
             return &q4_R_4x4_q8_0;
         }
+    } else if (cur->type == GGML_TYPE_Q4_RT) {
+        // elsewhere Q4_RT stays on its vec_dot kernels, which are faster than the generic tiles
+#if defined(__aarch64__)
+        if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8() && cur->ne[1] % 4 == 0) {
+            return &q4_RT_4x4_q8_0;
+        }
+#endif
     } else if (cur->type == GGML_TYPE_Q3_R) {
         if (cur->ne[1] % 4 == 0) {
             return &q3_R_4x4_q8_0;

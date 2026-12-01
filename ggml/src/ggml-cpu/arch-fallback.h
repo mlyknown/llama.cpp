@@ -47,6 +47,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
@@ -109,6 +111,8 @@
 #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
 #elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
 // repack.cpp
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
 #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
@@ -160,6 +164,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
@@ -227,6 +233,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
@@ -288,6 +296,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
@@ -359,6 +369,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
@@ -430,6 +442,8 @@
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
 #define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
 #define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
+#define ggml_gemv_q4_RT_4x4_q8_R_generic ggml_gemv_q4_RT_4x4_q8_R
+#define ggml_gemm_q4_RT_4x4_q8_R_generic ggml_gemm_q4_RT_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
