@@ -4675,8 +4675,8 @@ void ggml_vec_dot_q3_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
-    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off3);
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt3_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt3_off);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -4780,13 +4780,69 @@ void ggml_vec_dot_q4_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     float sumf = 0;
 
-#if defined(__AVX2__)
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__))
+    // VNNI tier: single vpdpbusd replaces the maddubs+madd pair (no int16 intermediate)
+    const __m256i ones_u8 = _mm256_set1_epi8(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc8 = _mm256_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut,  w16);
+
+        const __m128i st8[4] = {
+            step16,
+            _mm_bsrli_si128(step16, 4),
+            _mm_bsrli_si128(step16, 8),
+            _mm_bsrli_si128(step16, 12),
+        };
+        const __m128i of8[4] = {
+            off16,
+            _mm_bsrli_si128(off16, 4),
+            _mm_bsrli_si128(off16, 8),
+            _mm_bsrli_si128(off16, 12),
+        };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const block_q8_0 * yb = &y[4*ib + c2];
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) yb->qs);
+
+            const __m256i sums = _mm256_dpbusd_epi32(zero, ones_u8, q8);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            const __m256i merged = q_R_nibbles_natural(x[ib].qs + 16*c2);
+            const __m256i dots = _mm256_dpbusd_epi32(zero, merged, q8);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            const __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(t), _mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)));
+            const __m128 h = _mm_hadd_ps(f, f);
+            acc8 = _mm256_add_ps(acc8, _mm256_setr_m128(_mm_hadd_ps(h, h), _mm_setzero_ps()));
+        }
+    }
+
+    __m128 lo = _mm256_castps256_ps128(acc8);
+    __m128 hi = _mm256_extractf128_ps(acc8, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    sumf = _mm_cvtss_f32(_mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1)));
+#elif defined(__AVX2__)
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
     const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
-    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off4);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -4894,8 +4950,8 @@ void ggml_vec_dot_q5_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw, offset = U*nw
-    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
-    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off5);
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt5_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt5_off);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -5002,8 +5058,8 @@ void ggml_vec_dot_q6_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m128i mask_f = _mm_set1_epi8(0xF);
     // window code -> reconstruction slope/intercept: step = pw + nw; the off LUT holds nw, scaled by U = 63 below
-    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
-    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_nw);
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt6_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt6_nw);
     __m128 acc = _mm_setzero_ps();
 
     for (int64_t ib = 0; ib < nb; ++ib) {
@@ -5087,5 +5143,164 @@ void ggml_vec_dot_q6_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     }
 #endif
 
+    *s = sumf;
+}
+
+// ---- R-family K-style q8_R gemv: raw payload + affine correction with 128-value activation blocks ----
+// Q8_R: 128 values per block matching one Q4_R weight block, one fp16 scale, one bsum.
+// The per-subblock correction uses the ones trick (maddubs(ones, x)) since bsum is block-level.
+void ggml_vec_dot_q4_R_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q4_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    // fixed symmetric table, compile-time constants
+    const int step_const[16] = { kR4pw[0]+kR4nw[0], kR4pw[1]+kR4nw[1], kR4pw[2]+kR4nw[2], kR4pw[3]+kR4nw[3],
+                                   kR4pw[4]+kR4nw[4], kR4pw[5]+kR4nw[5], kR4pw[6]+kR4nw[6], kR4pw[7]+kR4nw[7],
+                                   kR4pw[8]+kR4nw[8], kR4pw[9]+kR4nw[9], kR4pw[10]+kR4nw[10], kR4pw[11]+kR4nw[11],
+                                   kR4pw[12]+kR4nw[12], kR4pw[13]+kR4nw[13], kR4pw[14]+kR4nw[14], kR4pw[15]+kR4nw[15] };
+    const int off_const[16] = { 15*kR4nw[0], 15*kR4nw[1], 15*kR4nw[2], 15*kR4nw[3],
+                                 15*kR4nw[4], 15*kR4nw[5], 15*kR4nw[6], 15*kR4nw[7],
+                                 15*kR4nw[8], 15*kR4nw[9], 15*kR4nw[10], 15*kR4nw[11],
+                                 15*kR4nw[12], 15*kR4nw[13], 15*kR4nw[14], 15*kR4nw[15] };
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) step_const);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) off_const);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut, w16);
+
+        const __m128i st8[4] = { step16, _mm_bsrli_si128(step16, 4), _mm_bsrli_si128(step16, 8), _mm_bsrli_si128(step16, 12) };
+        const __m128i of8[4] = { off16, _mm_bsrli_si128(off16, 4), _mm_bsrli_si128(off16, 8), _mm_bsrli_si128(off16, 12) };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) (y[ib].qs + 32*c2));
+
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            const __m256i merged = q_R_nibbles_natural(x[ib].qs + 16*c2);
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * dy), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        int sumi = 0;
+        for (int k = 0; k < 16; ++k) {
+            const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+            const int step = kR4pw[code] + kR4nw[code];
+            const int off = 15 * kR4nw[code];
+            int dot = 0, sy = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = k*8 + j;
+                const int q = ((x[ib].qs[idx/2] >> (4 * (idx % 2))) & 0xF);
+                dot += q * y[ib].qs[idx];
+                sy += y[ib].qs[idx];
+            }
+            sumi += step * dot - off * sy;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+#endif
+    *s = sumf;
+}
+
+// ---- RT-family q8_R gemv twin: same as R but reads the runtime window table ----
+void ggml_vec_dot_q4_RT_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q4_RT * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+
+#if defined(__AVX2__)
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128i mask_f = _mm_set1_epi8(0xF);
+    const __m128i step_lut = _mm_loadu_si128((const __m128i *) ggml_rt4_step);
+    const __m128i off_lut  = _mm_loadu_si128((const __m128i *) ggml_rt4_off);
+    __m128 acc = _mm_setzero_ps();
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        const __m128i w8 = _mm_loadl_epi64((const __m128i *) x[ib].window);
+        const __m128i w16 = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f), _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);
+        const __m128i off16  = _mm_shuffle_epi8(off_lut, w16);
+
+        const __m128i st8[4] = { step16, _mm_bsrli_si128(step16, 4), _mm_bsrli_si128(step16, 8), _mm_bsrli_si128(step16, 12) };
+        const __m128i of8[4] = { off16, _mm_bsrli_si128(off16, 4), _mm_bsrli_si128(off16, 8), _mm_bsrli_si128(off16, 12) };
+
+        for (int c2 = 0; c2 < 4; ++c2) {
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) (y[ib].qs + 32*c2));
+
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+
+            const __m256i merged = q_R_nibbles_natural(x[ib].qs + 16*c2);
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * dy), _mm_cvtepi32_ps(t), acc);
+        }
+    }
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+#else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = q4_RT_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        int sumi = 0;
+        for (int k = 0; k < 16; ++k) {
+            const int code = (k % 2 == 0) ? (x[ib].window[k/2] & 0xF) : (x[ib].window[k/2] >> 4);
+            const int step = ggml_rt4_pw[code] + ggml_rt4_nw[code];
+            const int off = 15 * ggml_rt4_nw[code];
+            int dot = 0, sy = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = k*8 + j;
+                const int q = ((x[ib].qs[idx/2] >> (4 * (idx % 2))) & 0xF);
+                dot += q * y[ib].qs[idx];
+                sy += y[ib].qs[idx];
+            }
+            sumi += step * dot - off * sy;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+#endif
     *s = sumf;
 }

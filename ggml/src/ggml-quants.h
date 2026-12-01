@@ -76,16 +76,30 @@ GGML_API void dequantize_row_q4_R(const block_q4_R * GGML_RESTRICT x, float * GG
 GGML_API void dequantize_row_q5_R(const block_q5_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q6_R(const block_q6_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
-// RT-family window table: runtime, one per process, set from the model's GGUF metadata
-// "rungq.window_table" (16 bytes, (pw<<4)|nw each) before any RT tensor is used
+// RT-family window tables: one per width (each type can carry its own learned table).
+// The GGUF metadata key "rungq.window_table" sets all four at once (legacy single-table
+// models); the per-width keys "rungq.window_table.q3" etc. override individually.
+GGML_API uint8_t ggml_rt3_pw[16];
+GGML_API uint8_t ggml_rt3_nw[16];
+GGML_API uint8_t ggml_rt3_step[16];
+GGML_API uint8_t ggml_rt3_off[16];   // 7 * nw
 GGML_API uint8_t ggml_rt4_pw[16];
 GGML_API uint8_t ggml_rt4_nw[16];
 GGML_API uint8_t ggml_rt4_step[16];
-GGML_API uint8_t ggml_rt4_off3[16];
-GGML_API uint8_t ggml_rt4_off4[16];
-GGML_API uint8_t ggml_rt4_off5[16];
-// set the RT table from 16 bytes; returns false and keeps the current table on invalid input
+GGML_API uint8_t ggml_rt4_off[16];   // 15 * nw
+GGML_API uint8_t ggml_rt5_pw[16];
+GGML_API uint8_t ggml_rt5_nw[16];
+GGML_API uint8_t ggml_rt5_step[16];
+GGML_API uint8_t ggml_rt5_off[16];   // 31 * nw
+GGML_API uint8_t ggml_rt6_pw[16];
+GGML_API uint8_t ggml_rt6_nw[16];
+GGML_API uint8_t ggml_rt6_step[16];
+GGML_API uint8_t ggml_rt6_off[16];   // 63 * nw (wraps u8, kernels scale by off_mul=63)
+// set one width's table from 16 bytes, (pw<<4)|nw each; returns false on invalid input
+GGML_API bool ggml_rt3_table_set(const uint8_t bytes[16]);
 GGML_API bool ggml_rt4_table_set(const uint8_t bytes[16]);
+GGML_API bool ggml_rt5_table_set(const uint8_t bytes[16]);
+GGML_API bool ggml_rt6_table_set(const uint8_t bytes[16]);
 
 GGML_API void   quantize_row_q3_RT_ref(const float * GGML_RESTRICT x, block_q3_RT * GGML_RESTRICT y, int64_t k);
 GGML_API void   quantize_row_q4_RT_ref(const float * GGML_RESTRICT x, block_q4_RT * GGML_RESTRICT y, int64_t k);
@@ -99,6 +113,10 @@ GGML_API void   dequantize_row_q3_RT(const block_q3_RT * GGML_RESTRICT x, float 
 GGML_API void   dequantize_row_q4_RT(const block_q4_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void   dequantize_row_q5_RT(const block_q5_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void   dequantize_row_q6_RT(const block_q6_RT * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
+// Q8_R: R-family activation type, 128-value blocks with precomputed sum
+GGML_API void   quantize_row_q8_R_ref(const float * GGML_RESTRICT x, block_q8_R * GGML_RESTRICT y, int64_t k);
+GGML_API void   dequantize_row_q8_R(const block_q8_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
 GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);

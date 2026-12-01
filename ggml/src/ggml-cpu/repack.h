@@ -144,22 +144,10 @@ static_assert(sizeof(block_q3_R_4) == 4 * sizeof(block_q3_R), "wrong q3_R_4 tile
 // Q8_R activation block for the R-family: 128 values matching one R weight block.
 // One fp16 scale and one precomputed block sum; same row size as q8_0 (4 * 34 bytes), so the
 // work buffer stride is unchanged. The gemv path consumes single blocks, the gemm path 4-row tiles.
-struct block_q8_R {
-    int32_t   bsum;        // sum of the 128 quantized values, for the weight bias correction
-    ggml_half d;           // scale of the 128 quantized values
-    uint8_t   pad[2];      // 136 bytes total, qs 8-byte aligned
-    int8_t    qs[128];     // 128 values, row-major
-};
-static_assert(sizeof(block_q8_R) == 4 * sizeof(block_q8_0), "wrong q8_R block size/padding");
+// block_q8_R defined in ggml-common.h (public type since Q8_R promotion)
 
 // 4-row gemm tile of block_q8_R; same size as the q8_0 4-row footprint, so it reuses the q8_0 sizing
-struct block_q8_Rx4 {
-    ggml_half d[4];        // one scale per row
-    int32_t   bsum[4];     // per-row sum of the 128 quantized values
-    uint8_t   pad[8];      // keep qs 32-byte aligned
-    int8_t    qs[4][128];  // 128 values per row, row-major
-};
-static_assert(sizeof(block_q8_Rx4) == 4 * sizeof(block_q8_R), "wrong q8_Rx4 tile size/padding");
+// block_q8_Rx4 defined in ggml-common.h (public type since Q8_R promotion)
 
 struct block_iq4_nlx4 {
     ggml_half d[4];            // deltas for 4 iq4_nl blocks

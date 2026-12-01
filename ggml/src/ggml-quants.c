@@ -2150,6 +2150,49 @@ void dequantize_row_q6_R(const block_q6_R * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// ====================== Q8_R activation quantization ======================
+
+void quantize_row_q8_R_ref(const float * GGML_RESTRICT x, block_q8_R * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK8_R == 0);
+    const int64_t nb = k / QK8_R;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_R; j++) {
+            const float v = x[i * QK8_R + j];
+            amax = MAX(amax, fabsf(v));
+        }
+
+        const float d = amax / ((float)(1 << 7) - 1);
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        float sum = 0.0f;
+        if (d != 0.0f) {
+            for (int j = 0; j < QK8_R; j++) {
+                const float x0 = x[i * QK8_R + j] * (1.0f / d);
+                const int8_t q = (int8_t) MIN(127, MAX(-128, nearbyintf(x0)));
+                y[i].qs[j] = q;
+                sum += (float)q;
+            }
+        } else {
+            memset(y[i].qs, 0, QK8_R);
+        }
+        y[i].bsum = (int32_t)sum;
+    }
+}
+
+void dequantize_row_q8_R(const block_q8_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK8_R == 0);
+    const int64_t nb = k / QK8_R;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK8_R; j++) {
+            y[i * QK8_R + j] = x[i].qs[j] * d;
+        }
+    }
+}
+
 // ====================== 5-bit (de)-quantization
 
 void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_RESTRICT y, int64_t k) {
@@ -6300,26 +6343,63 @@ static inline int q_RT_window_code(const uint8_t * window, int is) {
 uint8_t ggml_rt4_pw[16]   = { 4, 3, 6, 3, 5, 8, 3, 4, 6, 7, 5, 6, 4, 3, 7, 8 };
 uint8_t ggml_rt4_nw[16]   = { 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 8, 8 };
 uint8_t ggml_rt4_step[16] = { 6, 6, 9, 7, 9, 12, 8, 9, 11, 12, 11, 12, 11, 11, 15, 16 };
-uint8_t ggml_rt4_off3[16] = { 14, 21, 21, 28, 28, 28, 35, 35, 35, 35, 42, 42, 49, 56, 56, 56 };
-uint8_t ggml_rt4_off4[16] = { 30, 45, 45, 60, 60, 60, 75, 75, 75, 75, 90, 90, 105, 120, 120, 120 };
-uint8_t ggml_rt4_off5[16] = { 62, 93, 93, 124, 124, 124, 155, 155, 155, 155, 186, 186, 217, 248, 248, 248 };
+uint8_t ggml_rt4_off[16]  = { 30, 45, 45, 60, 60, 60, 75, 75, 75, 75, 90, 90, 105, 120, 120, 120 };
 
+uint8_t ggml_rt3_pw[16]   = { 4, 3, 6, 3, 5, 8, 3, 4, 6, 7, 5, 6, 4, 3, 7, 8 };
+uint8_t ggml_rt3_nw[16]   = { 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 8, 8 };
+uint8_t ggml_rt3_step[16] = { 6, 6, 9, 7, 9, 12, 8, 9, 11, 12, 11, 12, 11, 11, 15, 16 };
+uint8_t ggml_rt3_off[16]  = { 14, 21, 21, 28, 28, 28, 35, 35, 35, 35, 42, 42, 49, 56, 56, 56 };
 
+uint8_t ggml_rt5_pw[16]   = { 4, 3, 6, 3, 5, 8, 3, 4, 6, 7, 5, 6, 4, 3, 7, 8 };
+uint8_t ggml_rt5_nw[16]   = { 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 8, 8 };
+uint8_t ggml_rt5_step[16] = { 6, 6, 9, 7, 9, 12, 8, 9, 11, 12, 11, 12, 11, 11, 15, 16 };
+uint8_t ggml_rt5_off[16]  = { 62, 93, 93, 124, 124, 124, 155, 155, 155, 155, 186, 186, 217, 248, 248, 248 };
 
-bool ggml_rt4_table_set(const uint8_t bytes[16]) {
+uint8_t ggml_rt6_pw[16]   = { 4, 3, 6, 3, 5, 8, 3, 4, 6, 7, 5, 6, 4, 3, 7, 8 };
+uint8_t ggml_rt6_nw[16]   = { 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 8, 8 };
+uint8_t ggml_rt6_step[16] = { 6, 6, 9, 7, 9, 12, 8, 9, 11, 12, 11, 12, 11, 11, 15, 16 };
+uint8_t ggml_rt6_off[16]  = { 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 8, 8 }; // nw only; kernels scale by 63
+
+static bool rt_table_validate(const uint8_t bytes[16]) {
     for (int k = 0; k < 16; k++) {
         const int pw = bytes[k] >> 4, nw = bytes[k] & 0xF;
         if (pw < 1 || pw > 8 || nw < 1 || nw > 8) return false;
     }
+    return true;
+}
+
+static void rt_table_fill(uint8_t * pw_arr, uint8_t * nw_arr, uint8_t * step_arr,
+                          uint8_t * off_arr, int U, const uint8_t bytes[16]) {
     for (int k = 0; k < 16; k++) {
         const int pw = bytes[k] >> 4, nw = bytes[k] & 0xF;
-        ggml_rt4_pw[k]   = (uint8_t) pw;
-        ggml_rt4_nw[k]   = (uint8_t) nw;
-        ggml_rt4_step[k] = (uint8_t)(pw + nw);
-        ggml_rt4_off3[k] = (uint8_t)(7 * nw);
-        ggml_rt4_off4[k] = (uint8_t)(15 * nw);
-        ggml_rt4_off5[k] = (uint8_t)(31 * nw);
+        pw_arr[k]   = (uint8_t) pw;
+        nw_arr[k]   = (uint8_t) nw;
+        step_arr[k] = (uint8_t)(pw + nw);
+        if (off_arr) off_arr[k] = (uint8_t)(U * nw); // U=63 wraps u8 by design (kernels scale by off_mul)
     }
+}
+
+bool ggml_rt3_table_set(const uint8_t bytes[16]) {
+    if (!rt_table_validate(bytes)) return false;
+    rt_table_fill(ggml_rt3_pw, ggml_rt3_nw, ggml_rt3_step, ggml_rt3_off, 7, bytes);
+    return true;
+}
+
+bool ggml_rt4_table_set(const uint8_t bytes[16]) {
+    if (!rt_table_validate(bytes)) return false;
+    rt_table_fill(ggml_rt4_pw, ggml_rt4_nw, ggml_rt4_step, ggml_rt4_off, 15, bytes);
+    return true;
+}
+
+bool ggml_rt5_table_set(const uint8_t bytes[16]) {
+    if (!rt_table_validate(bytes)) return false;
+    rt_table_fill(ggml_rt5_pw, ggml_rt5_nw, ggml_rt5_step, ggml_rt5_off, 31, bytes);
+    return true;
+}
+
+bool ggml_rt6_table_set(const uint8_t bytes[16]) {
+    if (!rt_table_validate(bytes)) return false;
+    rt_table_fill(ggml_rt6_pw, ggml_rt6_nw, ggml_rt6_step, ggml_rt6_off, 63, bytes);
     return true;
 }
 

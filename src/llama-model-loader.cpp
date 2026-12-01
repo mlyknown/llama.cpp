@@ -586,15 +586,38 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        // R-family window table: one table per model, recorded in the file metadata.
-        // Process-global: the last loaded model wins; set before any R-family tensor is used.
+        // RT-family window tables: per-width, recorded in the file metadata.
+        // Legacy key "rungq.window_table" sets all four widths to the same table.
+        // Per-width keys "rungq.window_table.q3" etc. override individually.
         {
+            // legacy single-table key: applies to all widths
             const int64_t key_id = gguf_find_key(metadata, "rungq.window_table");
             if (key_id >= 0 && gguf_get_arr_type(metadata, key_id) == GGUF_TYPE_UINT8 &&
                 gguf_get_arr_n(metadata, key_id) == 16) {
                 const uint8_t * rt = (const uint8_t *) gguf_get_arr_data(metadata, key_id);
-                if (!ggml_rt4_table_set(rt)) {
+                bool ok = ggml_rt3_table_set(rt);
+                ok = ggml_rt4_table_set(rt) && ok;
+                ok = ggml_rt5_table_set(rt) && ok;
+                ok = ggml_rt6_table_set(rt) && ok;
+                if (!ok) {
                     LLAMA_LOG_WARN("%s: invalid rungq.window_table in %s, keeping the current table\n", __func__, fname.c_str());
+                }
+            }
+            // per-width keys override the legacy key
+            struct { const char * key; bool (*setter)(const uint8_t *); } per_width[] = {
+                { "rungq.window_table.q3", ggml_rt3_table_set },
+                { "rungq.window_table.q4", ggml_rt4_table_set },
+                { "rungq.window_table.q5", ggml_rt5_table_set },
+                { "rungq.window_table.q6", ggml_rt6_table_set },
+            };
+            for (auto & pw : per_width) {
+                const int64_t wid = gguf_find_key(metadata, pw.key);
+                if (wid >= 0 && gguf_get_arr_type(metadata, wid) == GGUF_TYPE_UINT8 &&
+                    gguf_get_arr_n(metadata, wid) == 16) {
+                    const uint8_t * rt = (const uint8_t *) gguf_get_arr_data(metadata, wid);
+                    if (!pw.setter(rt)) {
+                        LLAMA_LOG_WARN("%s: invalid %s in %s, keeping the current table\n", __func__, pw.key, fname.c_str());
+                    }
                 }
             }
         }

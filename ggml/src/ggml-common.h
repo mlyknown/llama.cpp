@@ -378,6 +378,26 @@ typedef struct {
     uint8_t qh[QK_R/4];            // 2 bits per value, 4 values per byte (32 bytes)
 } block_q6_R;
 
+// Q8_R activation block for the R-family: 128 values matching one R weight block.
+// One fp16 scale and one precomputed block sum; same row size as q8_0 (4 * 34 bytes), so the
+// work buffer stride is unchanged. The gemv path consumes single blocks, the gemm path 4-row tiles.
+typedef struct {
+    int32_t   bsum;        // sum of the 128 quantized values, for the weight bias correction
+    ggml_half d;           // scale of the 128 quantized values
+    uint8_t   pad[2];      // 136 bytes total, qs 8-byte aligned
+    int8_t    qs[128];     // 128 values, row-major
+} block_q8_R;
+//static_assert(sizeof(block_q8_R) == 4 * sizeof(block_q8_0), "wrong q8_R block size/padding");
+#define QK8_R 128
+
+// 4-row gemm tile of block_q8_R; same size as the q8_0 4-row footprint, so it reuses the q8_0 sizing
+typedef struct {
+    ggml_half d[4];        // one scale per row
+    int32_t   bsum[4];     // per-row sum of the 128 quantized values
+    uint8_t   pad[8];      // keep qs 32-byte aligned
+    int8_t    qs[4][128];  // 128 values per row, row-major
+} block_q8_Rx4;
+
 // Qx_RT: same block layout as Qx_R; the window codes index the model's own table
 // (GGUF metadata "rungq.window_table") instead of the fixed R table
 typedef block_q3_R block_q3_RT;

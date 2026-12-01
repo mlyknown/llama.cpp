@@ -4761,17 +4761,17 @@ void ggml_vec_dot_##TNAME##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, cons
     *s = sumf;                                                                                              \
 }
 
-Q_RT_VEC_DOT_IMPL(q3_RT, ggml_rt4_off3, 1,
+Q_RT_VEC_DOT_IMPL(q3_RT, ggml_rt3_off, 1,
     q_R_twobits_natural(x[ib].q2 + 8*c2, &m0, &m1);
     uint8x16_t b0, b1;
     q_R_onebits_natural(x[ib].q1 + 4*c2, &b0, &b1);
     m0 = vorrq_u8(m0, vshlq_n_u8(b0, 2));
     m1 = vorrq_u8(m1, vshlq_n_u8(b1, 2));
 )
-Q_RT_VEC_DOT_IMPL(q4_RT, ggml_rt4_off4, 1,
+Q_RT_VEC_DOT_IMPL(q4_RT, ggml_rt4_off, 1,
     q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
 )
-Q_RT_VEC_DOT_IMPL(q5_RT, ggml_rt4_off5, 1,
+Q_RT_VEC_DOT_IMPL(q5_RT, ggml_rt5_off, 1,
     q_R_nibbles_natural(x[ib].qs + 16*c2, &m0, &m1);
     uint8x16_t b0, b1;
     q_R_onebits_natural(x[ib].qh + 4*c2, &b0, &b1);

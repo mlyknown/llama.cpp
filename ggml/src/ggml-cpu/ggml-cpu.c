@@ -440,76 +440,10 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
-    [GGML_TYPE_Q3_RT] = {
-        .from_float               = quantize_row_q3_RT,
-        .vec_dot                  = ggml_vec_dot_q3_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q4_RT] = {
-        .from_float               = quantize_row_q4_RT,
-        .vec_dot                  = ggml_vec_dot_q4_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q5_RT] = {
-        .from_float               = quantize_row_q5_RT,
-        .vec_dot                  = ggml_vec_dot_q5_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q6_RT] = {
-        .from_float               = quantize_row_q6_RT,
-        .vec_dot                  = ggml_vec_dot_q6_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q3_RT] = {
-        .from_float               = quantize_row_q3_RT,
-        .vec_dot                  = ggml_vec_dot_q3_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q4_RT] = {
-        .from_float               = quantize_row_q4_RT,
-        .vec_dot                  = ggml_vec_dot_q4_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q5_RT] = {
-        .from_float               = quantize_row_q5_RT,
-        .vec_dot                  = ggml_vec_dot_q5_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q6_RT] = {
-        .from_float               = quantize_row_q6_RT,
-        .vec_dot                  = ggml_vec_dot_q6_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q3_RT] = {
-        .from_float               = quantize_row_q3_RT,
-        .vec_dot                  = ggml_vec_dot_q3_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q4_RT] = {
-        .from_float               = quantize_row_q4_RT,
-        .vec_dot                  = ggml_vec_dot_q4_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q5_RT] = {
-        .from_float               = quantize_row_q5_RT,
-        .vec_dot                  = ggml_vec_dot_q5_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
-    [GGML_TYPE_Q6_RT] = {
-        .from_float               = quantize_row_q6_RT,
-        .vec_dot                  = ggml_vec_dot_q6_RT_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
+    [GGML_TYPE_Q8_R] = {
+        .from_float               = NULL, // activation type; repack provides its own quantize
+        .vec_dot                  = NULL, // consumed via R-family kernels
+        .vec_dot_type             = GGML_TYPE_COUNT, // not a weight type
         .nrows                    = 1,
     },
     [GGML_TYPE_IQ4_XS] = {
