@@ -1154,6 +1154,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q4_R;
                 nr0 = N_R0_Q4_R;
+                // two src1 rows per threadgroup share each weight load
+                if (ne11 >= 2) {
+                    nr1 = 2;
+                    suffix = "_nr1_2";
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {
