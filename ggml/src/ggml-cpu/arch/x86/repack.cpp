@@ -6477,6 +6477,7 @@ struct r_q3_R {
     using tile = block_q3_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_3;
     static constexpr int off_mul = 1;
+    static constexpr bool signed_tile = false;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i h2 = r_twobits_natural(b[l].q2[j] + 8 * c2);
         const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].q1[j] + 4 * c2), _mm256_set1_epi8(1));
@@ -6507,10 +6508,12 @@ struct r_q4_R {
     using tile = block_q4_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_4;
     static constexpr int off_mul = 1;
+    static constexpr bool signed_tile = true;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         return r_nibbles_natural(b[l].qs[j] + 16 * c2);
-    }    static constexpr int wbytes = 2;
-    // decode one weight row of one block into signed 16-bit payload words: q * step - off
+    }    static constexpr int wbytes = 1;
+    // decode one weight row of one block into signed int8: q * step - off
+    // values in [-120, +120] fit int8; the gemm transfers signs to activations (maddubs path)
     static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
         for (int c2 = 0; c2 < 4; c2++) {
             const __m256i q = payload(b, l, j, c2);
@@ -6524,8 +6527,9 @@ struct r_q4_R {
                                                 _mm256_cvtepu8_epi16(oflo));
             const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
                                                 _mm256_cvtepu8_epi16(ofhi));
-            _mm256_storeu_si256((__m256i *) (dst + c2 * 64), d0);
-            _mm256_storeu_si256((__m256i *) (dst + c2 * 64 + 32), d1);
+            // pack 32 int16 to 32 int8: signed saturation is a no-op (values in [-120, +120])
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(d0, d1), 0xD8);
+            _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
         }
     }
 
@@ -6535,6 +6539,7 @@ struct r_q5_R {
     using tile = block_q5_R_4;
     static constexpr const uint8_t * off_lut = r_off_lut_5;
     static constexpr int off_mul = 1;
+    static constexpr bool signed_tile = false;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i b1 = _mm256_and_si256(r_bytes_from_bits_32(b[l].qh[j] + 4 * c2), _mm256_set1_epi8(1));
         return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(b1, 4));
@@ -6564,6 +6569,7 @@ struct r_q6_R {
     using tile = block_q6_R_4;
     static constexpr const uint8_t * off_lut = r_nw_lut_6;
     static constexpr int off_mul = 63;
+    static constexpr bool signed_tile = false;
     static __m256i payload(const tile * b, int l, int j, int c2) {
         const __m256i h2 = r_twobits_natural(b[l].qh[j] + 8 * c2);
         return _mm256_or_si256(r_nibbles_natural(b[l].qs[j] + 16 * c2), _mm256_slli_epi16(h2, 4));
@@ -6795,7 +6801,24 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
                         const uint8_t * dec = dec_s + ((size_t) xi * nb + l) * rowbytes;
                         const float daa = GGML_CPU_FP16_TO_FP32(ab->d[a]);
 
-                        if constexpr (P::wbytes == 1) {
+                        if constexpr (P::wbytes == 1 && P::signed_tile) {
+                            // Q4 RT: signed int8 tile, transfer weight signs to activations
+                            // |w| × sign(w)·a preserves the dot product exactly; no bias correction needed
+                            const __m256i * av = (const __m256i *) ab->qs[a];
+                            const __m256i av0 = _mm256_loadu_si256(av + 0);
+                            const __m256i av1 = _mm256_loadu_si256(av + 1);
+                            const __m256i av2 = _mm256_loadu_si256(av + 2);
+                            const __m256i av3 = _mm256_loadu_si256(av + 3);
+                            for (int j = 0; j < 4; j++) {
+                                const __m256i * wv = (const __m256i *) (dec + (size_t) j * P::wbytes * QK_R);
+                                __m256i dd = _mm256_setzero_si256();
+                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 0), av0);
+                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 1), av1);
+                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 2), av2);
+                                dd = mul_sum_i8_pairs_acc_int32x8(dd, _mm256_loadu_si256(wv + 3), av3);
+                                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dd), _mm256_set1_ps(dw_s[wbase + j] * daa), accv[j]);
+                            }
+                        } else if constexpr (P::wbytes == 1) {
                             const __m256i * av = (const __m256i *) ab->qs[a];
                             const __m256i av0 = _mm256_loadu_si256(av + 0);
                             const __m256i av1 = _mm256_loadu_si256(av + 1);

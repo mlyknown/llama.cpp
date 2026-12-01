@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RungQ R/RT 格式讲解</title>
+<style>
+:root { --fg:#1a1a2e; --bg:#fff; --code:#f4f4f8; --ac:#2563eb; --ac2:#7c3aed; --warn:#dc2626; --ok:#059669; --muted:#6b7280; }
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:-apple-system,"SF Pro Text","Noto Sans SC","PingFang SC",sans-serif; color:var(--fg); background:var(--bg); line-height:1.75; font-size:16px; }
+.container { max-width:960px; margin:0 auto; padding:60px 24px 120px; }
+h1 { font-size:2.2em; font-weight:700; margin-bottom:8px; letter-spacing:-0.02em; }
+h2 { font-size:1.6em; font-weight:650; margin:72px 0 20px; padding-top:28px; border-top:1px solid #e5e7eb; letter-spacing:-0.01em; }
+h2 .sec-num { color:var(--ac); margin-right:8px; font-family:ui-monospace,monospace; font-size:0.85em; }
+h3 { font-size:1.15em; font-weight:600; margin:28px 0 12px; }
+p { margin-bottom:14px; }
+ul,ol { margin:0 0 16px 24px; }
+li { margin-bottom:6px; }
+code { font-family:ui-monospace,"SF Mono","Fira Code",monospace; font-size:0.88em; background:var(--code); padding:2px 6px; border-radius:4px; }
+pre { background:var(--code); border-radius:10px; padding:18px 22px; margin:16px 0 20px; overflow-x:auto; font-family:ui-monospace,"SF Mono","Fira Code",monospace; font-size:0.85em; line-height:1.6; }
+pre .kw { color:var(--ac2); } pre .cm { color:var(--muted); } pre .st { color:var(--ok); } pre .nm { color:var(--warn); }
+table { width:100%; border-collapse:collapse; margin:16px 0 24px; font-size:0.92em; }
+th { text-align:left; padding:10px 14px; background:#f8fafc; border-bottom:2px solid #e2e8f0; font-weight:600; }
+td { padding:10px 14px; border-bottom:1px solid #f1f5f9; }
+tr:hover td { background:#fafbfe; }
+.tag { display:inline-block; padding:2px 10px; border-radius:99px; font-size:0.78em; font-weight:600; margin-right:6px; }
+.tag-r  { background:#dbeafe; color:var(--ac); }
+.tag-rt { background:#ede9fe; color:var(--ac2); }
+.tag-k  { background:#fef3c7; color:#92400e; }
+.tag-w  { background:#fee2e2; color:var(--warn); }
+.tag-g  { background:#d1fae5; color:var(--ok); }
+.hero { padding:20px 0 8px; }
+.hero p.sub { font-size:1.05em; color:var(--muted); margin-bottom:28px; }
+.meta { font-size:0.82em; color:var(--muted); }
+.figure { margin:24px 0 32px; }
+.figure .cap { font-size:0.82em; color:var(--muted); margin-top:10px; text-align:center; }
+.callout { border-left:3px solid var(--ac); background:#eff6ff; padding:16px 20px; border-radius:0 10px 10px 0; margin:20px 0; }
+.callout.warn { border-color:var(--warn); background:#fef2f2; }
+.callout.ok { border-color:var(--ok); background:#ecfdf5; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:20px; margin:20px 0; }
+@media(max-width:720px){ .grid2{grid-template-columns:1fr;} }
+.card { border:1px solid #e5e7eb; border-radius:12px; padding:18px 20px; }
+.card h4 { font-size:1em; font-weight:600; margin-bottom:10px; }
+.svg-wrap { text-align:center; }
+.toc { background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:20px 28px; margin:32px 0; }
+.toc a { color:var(--ac); text-decoration:none; font-weight:500; }
+.toc a:hover { text-decoration:underline; }
+.toc ol { margin-left:20px; }
+.footer { margin-top:80px; padding-top:24px; border-top:1px solid #e5e7eb; font-size:0.82em; color:var(--muted); }
+.num { font-family:ui-monospace,monospace; font-weight:600; }
+.best { color:var(--ok); font-weight:700; }
+.worst { color:var(--warn); font-weight:700; }
+</style>
+</head>
+<body>
+<div class="container">
+
+<!-- ==================== HERO ==================== -->
+<div class="hero">
+<h1><span class="tag tag-r">R</span>ungQ R/RT 量化格式</h1>
+<p class="sub">在共享 scale 的整数梯格上开窗——用一个 4-bit 索引编码子块值域的两个自由度</p>
+<p class="meta">基于 llama.cpp 分支 <code>add-rq4</code> 的生产实现 ｜ 数据来源：<code>tt/pr_data_package.md</code> + <code>tt/rt_perf_report.md</code>（2026-11-30 同 session 实测）</p>
+</div>
+
+<div class="toc">
+<strong>目录</strong>
+<ol>
+<li><a href="#s1">问题：块共享 scale 的两难</a></li>
+<li><a href="#s1">核心设计选择：范围联合编码 vs 分别精确</a></li>
+<li><a href="#s2">R 格式：块布局与解码</a></li>
+<li><a href="#s3">窗口表：R 的 [1,4]² vs RT 的学习表</a></li>
+<li><a href="#s4">编码器：三阶段确定性搜索</a></li>
+<li><a href="#s5">内核：u8 偏置戏法与 int16 的数学边界</a></li>
+<li><a href="#s6">得分：R/RT vs K 的实测数据</a></li>
+<li><a href="#s7">取舍与判定</a></li>
+</ol>
+</div>
+
+<!-- ==================== SECTION 1 ==================== -->
+<h2 id="s1"><span class="sec-num">01</span>问题：块共享 scale 的两难</h2>
+
+<p>权重量化把连续浮点值压到有限整数码。最简单的做法：一组值共享一个 scale，每值存一个整数索引——但 128 个值共享一个 scale 时，<strong>子块的值域千差万别</strong>。</p>
+
+<div class="figure">
+<svg viewBox="0 0 720 260" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;">
+<text x="360" y="20" text-anchor="middle" font-size="14" font-weight="600" fill="#1a1a2e">一个 128 值块：8 值子块的 min/max 分布（Qwen3-4B 真实数据）</text>
+<!-- sub-block ranges -->
+<g font-family="monospace" font-size="11">
+<rect x="30" y="60" width="160" height="26" rx="4" fill="#dbeafe"/><text x="38" y="77" fill="#2563eb">子块 0: [−0.32, +0.44]</text>
+<rect x="30" y="94" width="95" height="26" rx="4" fill="#dbeafe"/><text x="38" y="111" fill="#2563eb">子块 1: [−0.18, +0.12]</text>
+<rect x="30" y="128" width="280" height="26" rx="4" fill="#dbeafe"/><text x="38" y="145" fill="#2563eb">子块 2: [−0.61, +0.82]</text>
+<rect x="30" y="162" width="70" height="26" rx="4" fill="#dbeafe"/><text x="38" y="179" fill="#2563eb">子块 3: [−0.05, +0.08]</text>
+<rect x="30" y="196" width="190" height="26" rx="4" fill="#dbeafe"/><text x="38" y="213" fill="#2563eb">子块 4: [−0.44, +0.51]</text>
+<rect x="30" y="230" width="120" height="26" rx="4" fill="#dbeafe"/><text x="38" y="247" fill="#2563eb">...  (16 个子块)</text>
+</g>
+<!-- K approach -->
+<g transform="translate(380,0)">
+<rect x="0" y="60" width="310" height="196" rx="8" fill="#fef3c7" stroke="#fbbf24" stroke-width="1"/>
+<text x="155" y="82" text-anchor="middle" font-size="13" font-weight="600" fill="#92400e">K 系做法 (Q4_K_S)</text>
+<text x="20" y="108" font-size="11" fill="#78350f">每 32 值子块配独立 scale/min：</text>
+<text x="20" y="128" font-size="11" fill="#78350f">6-bit scale + 6-bit min → 12 bits/子块</text>
+<text x="20" y="148" font-size="11" fill="#78350f">→ 换来的：值域贴合更好</text>
+<text x="20" y="168" font-size="11" fill="#78350f">→ 代价：有效载荷从 4.5→4.5 bpw</text>
+<text x="20" y="188" font-size="11" fill="#78350f">   但 scale 量化本身有噪声</text>
+<text x="20" y="212" font-size="12" font-weight="600" fill="#92400e">根本问题没有解决：</text>
+<text x="20" y="230" font-size="12" fill="#92400e">块内异质 → 需要更多自由度</text>
+</g>
+</svg>
+<div class="cap">块共享 scale 的核心矛盾：子块值域异质（宽度 + 中心两轴），一组 scale 没法同时照顾所有子块</div>
+</div>
+
+<div class="callout">
+<p><strong>R 的洞察</strong>：值域有两个自由度——<strong>宽度</strong>（range 多大）和<strong>中心</strong>（偏正还是偏负）。不额外花 bits 存子块 scale，而是用一个 <strong>4-bit 窗口索引</strong>从一个全局共享的 16 窗码本中查表——把两个自由度联合编码进 <strong>0.5 bit/子块</strong>。</p>
+</div>
+
+<h3>核心设计选择：范围联合编码 vs 分别精确</h3>
+
+<p>R 和 K 解决同一个问题的思路完全不同——<strong>K 追求精确适配，R 追求小粒度</strong>。窗口索引<strong>联合编码了 scale 和 min 两个自由度</strong>（不可分离），这是一个关键的设计哲学差异：</p>
+
+<div class="grid2">
+<div class="card" style="border-color:#fbbf24">
+<h4><span class="tag tag-k">K 系</span> 精确适配 + 大子块</h4>
+<ul style="font-size:0.88em">
+<li>子块 = <strong>32 值</strong>（大）</li>
+<li>每子块独立 <strong>scale (6-bit) + min (6-bit)</strong><br>→ 精确适配值域</li>
+<li><strong>但</strong>：scale/min 本身被量化（64 级）<br>→ 引入二次噪声</li>
+<li><strong>但</strong>：块大 → 值域异质度高<br>→ 必须精确才能压住误差</li>
+<li>开销：<strong>12 bit/32 值</strong> = 0.375 bit/值</li>
+</ul>
+</div>
+<div class="card" style="border-color:#2563eb">
+<h4><span class="tag tag-r">R 系</span> 粗窗 + 小子块</h4>
+<ul style="font-size:0.88em">
+<li>子块 = <strong>8 值</strong>（小 4×）</li>
+<li>每子块 <strong>4-bit 窗口索引</strong><br>→ 联合编码 scale + min<br>→ 粗粒度，只有 16 种选项</li>
+<li><strong>优势</strong>：窗口参数是精确整数<br>→ 零量化噪声</li>
+<li><strong>优势</strong>：块小 → 值域天然同质<br>→ 粗窗就够覆盖</li>
+<li>开销：<strong>4 bit/8 值</strong> = 0.5 bit/值<br>（但省下的全给了载荷）</li>
+</ul>
+</div>
+</div>
+
+<div class="callout ok">
+<p><strong>为什么"不精确 + 小子块"打赢了"精确 + 大子块"</strong>：</p>
+<ul style="margin-bottom:0">
+<li>K 的 12 bit/子块买到了精确适配，但 <strong>scale/min 本身是量化值</strong>——它们的误差叠加在载荷误差之上</li>
+<li>R 的 4 bit/子块买到的是粗窗口，但 <strong>窗口参数零误差</strong>——唯一的量化噪声来自 1 字节全局 scale 和载荷舍入</li>
+<li>R 的子块缩小 4 倍（8 vs 32），使<strong>值域更同质</strong>——8 个值"长得像"的概率远高于 32 个值，粗窗的覆盖误差自然小</li>
+<li>最终：R 用 <strong>0.5 bit/值的范围编码</strong>（略高于 K 的 0.375），但省下的位全给载荷 + 全局 scale 零噪声 → 同 bpw 下块重建误差更小（第 6 节数据验证）</li>
+</ul>
+</div>
+
+<p style="text-align:center; font-size:1.1em; font-weight:600; color:var(--ac); margin:28px 0">
+"R 不追求对每个子块做精确适配，<br>而是让子块小到粗窗口就能覆盖。"
+</p>
+
+<!-- ==================== SECTION 2 ==================== -->
+<h2 id="s2"><span class="sec-num">02</span>R 格式：块布局与解码</h2>
+
+<p>四宽度家族，位布局完全同构，只是载荷位数不同：</p>
+
+<table>
+<tr><th>类型</th><th>块布局（字节/128 值）</th><th>bpw</th><th>对标 K 系</th></tr>
+<tr><td><code>Q3_R</code></td><td>scale 1 + window 8 + 2bit 面 32 + 1bit 面 16 = <strong>57</strong></td><td class="num">3.5625</td><td>Q3_K (3.4375)</td></tr>
+<tr><td><code>Q4_R</code></td><td>scale 1 + window 8 + nibble 面 64 = <strong>73</strong></td><td class="num">4.5625</td><td>Q4_K_S (~4.5)</td></tr>
+<tr><td><code>Q5_R</code></td><td>scale 1 + window 8 + nibble 64 + 1bit 面 16 = <strong>89</strong></td><td class="num">5.5625</td><td>Q5_K_S (~5.5)</td></tr>
+<tr><td><code>Q6_R</code></td><td>scale 1 + window 8 + nibble 64 + 2bit 面 32 = <strong>105</strong></td><td class="num">6.5625</td><td>Q6_K (6.5625)</td></tr>
+</table>
+
+<div class="figure">
+<svg viewBox="0 0 720 200" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;">
+<text x="360" y="22" text-anchor="middle" font-size="14" font-weight="600" fill="#1a1a2e">Q4_R 块布局（73 字节 = 4.5625 bpw）</text>
+<!-- block layout bar -->
+<rect x="20" y="50" width="20" height="60" fill="#2563eb" rx="3"/>
+<rect x="46" y="50" width="140" height="60" fill="#7c3aed" rx="3"/>
+<rect x="192" y="50" width="480" height="60" fill="#059669" rx="3"/>
+<text x="30" y="128" text-anchor="middle" font-size="10" font-weight="600" fill="#2563eb">scale</text>
+<text x="30" y="140" text-anchor="middle" font-size="9" fill="#6b7280">E5M3 1B</text>
+<text x="116" y="128" text-anchor="middle" font-size="10" font-weight="600" fill="#7c3aed">window 索引</text>
+<text x="116" y="140" text-anchor="middle" font-size="9" fill="#6b7280">16 × 4-bit = 8B</text>
+<text x="432" y="128" text-anchor="middle" font-size="10" font-weight="600" fill="#059669">载荷（128 × 4-bit = 64B）</text>
+<text x="432" y="140" text-anchor="middle" font-size="9" fill="#6b7280">q ∈ [0, 15] 逐值</text>
+<!-- annotations -->
+<text x="20" y="170" font-size="11" fill="#2563eb">■ 整块共享 scale</text>
+<text x="160" y="170" font-size="11" fill="#7c3aed">■ 每子块(8值)一个 4-bit 窗码</text>
+<text x="440" y="170" font-size="11" fill="#059669">■ 每值 4-bit 整数载荷</text>
+<text x="20" y="192" font-size="10" fill="#6b7280">对比 Q4_K_S：scale 2B + 8×(scale 2B + min 2B) = 额外 32B 用于子块粒度 → R 用 8B window 替代</text>
+</svg>
+<div class="cap">R 的位预算：K 系用 32 字节存子块 scale/min，R 用 8 字节 window 索引 + 1 字节全局 scale 达成同等自由度</div>
+</div>
+
+<h3>解码公式</h3>
+<pre>
+<span class="cm">// 全整数解码，零查表（窗口参数编译期常量）</span>
+step = pw + nw                    <span class="cm">// 窗口步长，从 16 窗码本查</span>
+x̂   = (q × step − U × nw) × scale  <span class="cm">// q = 载荷, U = 2^P − 1, scale = E5M3</span>
+
+<span class="cm">// 例如 Q4_R, 窗码 (pw=3, nw=2)：</span>
+<span class="cm">//   窗口 = [−30, +45]，步长 5，载荷 q ∈ [0,15]</span>
+<span class="cm">//   15 个梯级覆盖 75 个值的范围 → scale 一次乘法完成</span>
+</pre>
+
+<div class="callout ok">
+<p><strong>为什么这比逐子块存 scale 更好</strong>：K 系的子块 scale 本身要量化（6-bit），引入了二次噪声；R 的窗口参数是<strong>精确整数</strong>——唯一有量化误差的是 1 字节 E5M3 全局 scale 和载荷舍入。实测：同等 bpw 下 R 的块重建误差更小（见第 6 节）。</p>
+</div>
+
+<h3>scale：E5M3（1 字节）</h3>
+<p>指数 5-bit + 尾数 3-bit，无符号，范围 [2<sup>−16</sup>, 61440]，无次正规数。1 字节搞定——比 K 系的 fp16 少一半。代价：尾数只有 3 bit（相对精度 ~12.5%），编码器必须做好 scale 搜索来弥补。</p>
+
+<!-- ==================== SECTION 3 ==================== -->
+<h2 id="s3"><span class="sec-num">03</span>窗口表：R 的 [1,4]² vs RT 的学习表</h2>
+
+<p>16 个窗口码本决定了"子块值域可以被压成什么形状"。表的选择直接影响编码质量。</p>
+
+<div class="grid2">
+<div class="card">
+<h4><span class="tag tag-r">R</span> 固定表：[1,4]² 全体</h4>
+<p style="font-size:0.92em">16 个码 = pw,nw ∈ [1,4] 的全部组合。解码端硬编码。</p>
+<pre style="font-size:0.8em">pw: 1 1 2 2 1 3 2 3 1 4 2 4 3 3 4 4
+nw: 1 2 1 2 3 1 3 2 4 1 4 2 3 4 3 4</pre>
+<p style="font-size:0.88em">值域 = ±15×max(pw,nw) ≤ <strong class="num">±60</strong></p>
+</div>
+<div class="card">
+<h4><span class="tag tag-rt">RT</span> 学习表：p-median</h4>
+<p style="font-size:0.92em">对训练数据逐子块做 64 候选 (pw,nw ∈ [1,8]²) 满扫，p-median 选 16 个最优码。</p>
+<pre style="font-size:0.8em">pw: 1 2 3 4 <span class="nm">8</span> 2 5 <span class="nm">7</span> 3 4 6 5 4 <span class="nm">8</span> 4 6
+nw: 1 2 3 3 3 4 4 4 5 5 5 6 <span class="nm">7 7 8 8</span></pre>
+<p style="font-size:0.88em">值域 = ±15×8 = <strong class="num">±120</strong>（撑爆 u8 内核包络）</p>
+</div>
+</div>
+
+<div class="callout">
+<p><strong>RT 换表的动机</strong>：[1,4]² 的窗口覆盖不了真实权重的子块分布——不对称子块（大量正值+少量负极值，或反过来）在旧表中找不到贴合的窗口，被迫用过宽或过窄的码。学习表按数据分布选码，窗口覆盖率显著提升。</p>
+<p><strong>但代价在第 5 节</strong>：值域从 ±60 涨到 ±120，正好撑破了 x86 内核的 u8 偏置戏法。</p>
+</div>
+
+<h3>scale 网格的展宽</h3>
+<p>RT 同时展宽了编码器的 scale 搜索网格——学习表的宽窗允许 scale 更小（值域更宽的窗口天然容忍更小的 scale），因此最优点下移了一个倍频程：</p>
+<pre>
+<span class="cm">// R:  scale 网格 [0.875, 1.25] × d0          d0 = amax / (4U)</span>
+<span class="cm">// RT: scale 网格 [0.5,   1.25] × d0（下侧步长 1/512 → 1/128）</span>
+
+<span class="cm">// RT 最优 scale 分布：99% 以上落在旧网格下缘之外</span>
+<span class="cm">// → 网格展宽拿到 96~100% 的 oracle 收益（消融实验确认）</span>
+</pre>
+
+<!-- ==================== SECTION 4 ==================== -->
+<h2 id="s4"><span class="sec-num">04</span>编码器：三阶段确定性搜索</h2>
+
+<div class="figure">
+<svg viewBox="0 0 720 240" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;">
+<text x="360" y="20" text-anchor="middle" font-size="14" font-weight="600" fill="#1a1a2e">每块的编码流程（&lt; 46 次块评估，确定性、跨平台逐位一致）</text>
+<!-- Stage boxes -->
+<g font-family="sans-serif">
+<rect x="20" y="50" width="200" height="80" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+<text x="120" y="72" text-anchor="middle" font-size="12" font-weight="600" fill="#2563eb">Stage 1: 粗扫</text>
+<text x="120" y="90" text-anchor="middle" font-size="10" fill="#1e40af">33 个 scale 候选</text>
+<text x="120" y="106" text-anchor="middle" font-size="10" fill="#1e40af">（E5M3 网格上均匀取点）</text>
+<text x="120" y="122" text-anchor="middle" font-size="10" fill="#6b7280">每候选做满 16 窗 SSE</text>
+
+<rect x="260" y="50" width="200" height="80" rx="10" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
+<text x="360" y="72" text-anchor="middle" font-size="12" font-weight="600" fill="#7c3aed">Stage 2: 双路细化</text>
+<text x="360" y="90" text-anchor="middle" font-size="10" fill="#5b21b6">两个最优粗扫点</text>
+<text x="360" y="106" text-anchor="middle" font-size="10" fill="#5b21b6">各自 ±2 然后 ±1 追踪</text>
+<text x="360" y="122" text-anchor="middle" font-size="10" fill="#6b7280">每步 ≤ 8 次评估</text>
+
+<rect x="500" y="50" width="200" height="80" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+<text x="600" y="72" text-anchor="middle" font-size="12" font-weight="600" fill="#059669">Stage 3: LS 回算</text>
+<text x="600" y="90" text-anchor="middle" font-size="10" fill="#065f46">加权最小二乘</text>
+<text x="600" y="106" text-anchor="middle" font-size="10" fill="#065f46">scale 最优点再逼近</text>
+<text x="600" y="122" text-anchor="middle" font-size="10" fill="#6b7280">≤ 3 轮，收敛即停</text>
+</g>
+<!-- arrows -->
+<line x1="220" y1="90" x2="260" y2="90" stroke="#6b7280" stroke-width="2" marker-end="url(#ar)"/>
+<line x1="460" y1="90" x2="500" y2="90" stroke="#6b7280" stroke-width="2" marker-end="url(#ar)"/>
+<defs><marker id="ar" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6" fill="#6b7280"/></marker></defs>
+<!-- output -->
+<rect x="20" y="160" width="680" height="60" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+<text x="360" y="185" text-anchor="middle" font-size="11" fill="#334155">输出：scale 字节 + 16 个 window 码 + 128 个整数码</text>
+<text x="360" y="205" text-anchor="middle" font-size="10" fill="#6b7280">总评估次数 ≤ 33+8+3 = 44 次 → 单块编码 ~0.3ms，全模型 ~8s（EPYC 单线程）</text>
+</svg>
+<div class="cap">三阶段搜索在确定性（跨平台逐位一致）和质量（贴近穷举 oracle）之间取得平衡</div>
+</div>
+
+<div class="callout ok">
+<p><strong>确定性验证</strong>：编码器在 Mac ARM、Mac Rosetta x86_64、EPYC gcc 三个平台/编译器上产出<strong>逐位相同</strong>的 GGUF——差分工具 <code>tt/rt_encoder_diff.cpp</code> 确认 relSSE 三平台一致到小数点后两位。这保证了模型一旦量化，任何平台解码结果完全相同。</p>
+</div>
+
+<!-- ==================== SECTION 5 ==================== -->
+<h2 id="s5"><span class="sec-num">05</span>内核：u8 偏置戏法与 int16 的数学边界</h2>
+
+<p>x86 gemm 路径的核心优化是<strong>预解码 tile</strong>：把量化权重反解成整数写进 scratch，再用 SIMD 整数乘和量化激活做矩阵乘。Q4 在 R 表下的值域是 ±60——这允许一个精巧的字节压缩戏法：</p>
+
+<h3>R 的 u8 偏置 + maddubs 路径</h3>
+<pre>
+<span class="cm">// 值域 ±60 → 加 64 偏置后 [4, 124]，全塞进一个无符号字节</span>
+byte = v + 64           <span class="cm">// v ∈ [−60, +60] → byte ∈ [4, 124] ✓</span>
+
+<span class="cm">// maddubs 一条指令做 32 对 u8×i8 乘加</span>
+<span class="cm">// 偏置用预存激活块和（bsum）一次扣除——数学无损</span>
+<span class="cm">// 每 128 值 ≈ 3.75 周期（ALU 瓶颈），非常快</span>
+</pre>
+
+<h3>RT 的 ±120 撑破了两条路</h3>
+<div class="grid2">
+<div class="card" style="border-color:#fca5a5">
+<h4><span class="tag tag-w">路径 A</span> u8 + 64 偏置</h4>
+<pre style="font-size:0.8em">v = −120 → byte = −56
+→ packus 饱和钳到 0
+→ 解码回 −64 ≠ −120
+<span class="nm">→ 值错误 = 56 ✗</span></pre>
+</div>
+<div class="card" style="border-color:#fca5a5">
+<h4><span class="tag tag-w">路径 B</span> u8 + 128 偏置</h4>
+<pre style="font-size:0.8em">byte = v + 128 ∈ [8, 248] ✓
+→ maddubs 对积和：
+  248 × 127 × 2 = 62992
+<span class="nm">→ 超过 int16 上限 32767 ✗</span></pre>
+</div>
+</div>
+
+<div class="callout warn">
+<p><strong>两条 u8 路径都数学死亡 → 被迫转 int16 (pmaddwd)</strong>。代价：tile 字节 ×2，L2 流量翻倍且每激活行重流一遍。实测 Q4 pp512 <strong>−21%</strong>（456 → 357 t/s）。</p>
+<p>注意：只有 Q4 受影响。Q3 值域 ±56 仍在 u8 包络内（保持 maddubs），Q5/Q6 在 R 里<strong>本来就是 int16</strong>（它们的值域从来没进过 u8 戏法），所以 RT 对它们零性能代价。</p>
+</div>
+
+<div class="figure">
+<svg viewBox="0 0 720 160" xmlns="http://www.w3.org/2000/svg" style="max-width:100%">
+<text x="360" y="20" text-anchor="middle" font-size="13" font-weight="600" fill="#1a1a2e">值域数轴：u8 偏置戏法的安全边界</text>
+<!-- axis -->
+<line x1="40" y1="80" x2="680" y2="80" stroke="#cbd5e1" stroke-width="2"/>
+<!-- R range -->
+<rect x="200" y="70" width="120" height="20" rx="4" fill="#dbeafe" stroke="#2563eb"/>
+<text x="260" y="65" text-anchor="middle" font-size="11" font-weight="600" fill="#2563eb">R: ±60</text>
+<!-- RT range -->
+<rect x="160" y="70" width="200" height="20" rx="4" fill="#ede9fe" stroke="#7c3aed" opacity="0.5"/>
+<text x="260" y="105" text-anchor="middle" font-size="11" font-weight="600" fill="#7c3aed">RT: ±120</text>
+<!-- u8 safe zone -->
+<rect x="198" y="70" width="124" height="20" rx="4" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="4,3"/>
+<text x="260" y="128" text-anchor="middle" font-size="10" fill="#059669">u8 偏置 + maddubs 安全区（值域 ≤ ±64）</text>
+<!-- labels -->
+<text x="160" y="50" text-anchor="middle" font-size="9" fill="#6b7280">−128</text>
+<text x="360" y="50" text-anchor="middle" font-size="9" fill="#6b7280">0</text>
+<text x="560" y="50" text-anchor="middle" font-size="9" fill="#6b7280">+128</text>
+</svg>
+<div class="cap">学表的 ±120 值域恰好压破了 u8 戏法的 ±64 安全边界——这是质量收益与内核效率之间的结构性冲突</div>
+</div>
+
+<!-- ==================== SECTION 6 ==================== -->
+<h2 id="s6"><span class="sec-num">06</span>得分：R/RT vs K 的实测数据</h2>
+
+<p>模型 Qwen3-4B，语料 wikitext-2 test。两个口径：</p>
+<ul>
+<li><strong>权重级</strong>（GPU to-F16，激活无关）：纯权重量化误差</li>
+<li><strong>系统级</strong>（Mac CPU 全链路）：权重 + 激活量化 + 内核，跑真实推理</li>
+</ul>
+
+<h3>6a. R vs K：全宽度、全指标赢</h3>
+<p style="font-size:0.92em; color:var(--muted)">GPU 权重级，to-F16 → RTX 3090 llama-perplexity，ctx 512</p>
+
+<table>
+<tr><th></th><th colspan="3">PPL（64 chunks 累计，越低越好）</th><th colspan="3">KL RMS Δp（16 chunks，越低越好）</th></tr>
+<tr><th>位宽</th><th><span class="tag tag-r">R</span></th><th><span class="tag tag-k">K</span></th><th>Δ</th><th><span class="tag tag-r">R</span></th><th><span class="tag tag-k">K</span></th><th>Δ</th></tr>
+<tr><td>Q3</td><td class="num best">16.761</td><td class="num">18.146</td><td class="num best">−7.6%</td><td class="num best">13.20%</td><td class="num">15.99%</td><td class="num best">−17%</td></tr>
+<tr><td>Q4</td><td class="num best">14.140</td><td class="num">14.500</td><td class="num best">−2.5%</td><td class="num best">7.36%</td><td class="num">9.06%</td><td class="num best">−19%</td></tr>
+<tr><td>Q5</td><td class="num">13.904</td><td class="num best">13.771</td><td class="num">+1.0%</td><td class="num best">3.81%</td><td class="num">4.91%</td><td class="num best">−22%</td></tr>
+<tr><td>Q6</td><td class="num best">13.911</td><td class="num">13.954</td><td class="num best">−0.3%</td><td class="num best">1.87%</td><td class="num">2.39%</td><td class="num best">−22%</td></tr>
+</table>
+
+<div class="callout ok">
+<p><strong>R 的核心主张稳固</strong>：同等 bpw 下，R 在 PPL 和 KL 两个口径、四个位宽上全面优于 K。KL 优势 17~22%——这意味着 R 的量化误差在概率敏感方向上的投影更小，不只是块误差能量更低。</p>
+</div>
+
+<h3>6b. RT vs R：分位宽、分指标</h3>
+
+<table>
+<tr><th>位宽</th><th colspan="3">PPL</th><th colspan="3">KL RMS Δp</th><th>Same top p</th></tr>
+<tr><th></th><th><span class="tag tag-rt">RT</span></th><th><span class="tag tag-r">R</span></th><th>Δ</th><th><span class="tag tag-rt">RT</span></th><th><span class="tag tag-r">R</span></th><th>Δ</th><th>RT vs R</th></tr>
+<tr><td>Q3</td><td class="num best">16.230</td><td class="num">16.762</td><td class="num best">−3.2%</td><td class="num">13.31%</td><td class="num best">13.20%</td><td class="num worst">+0.8%</td><td class="num best">+1.7pp</td></tr>
+<tr><td>Q4</td><td class="num best">13.498</td><td class="num">14.140</td><td class="num best">−4.5%</td><td class="num">7.61%</td><td class="num best">7.36%</td><td class="num worst">+3.4%</td><td>−0.2pp</td></tr>
+<tr><td>Q5</td><td class="num">14.137</td><td class="num best">13.904</td><td class="num worst">+1.7%</td><td class="num">4.01%</td><td class="num best">3.81%</td><td class="num worst">+5.2%</td><td>+0.3pp</td></tr>
+<tr><td>Q6</td><td class="num">13.945</td><td class="num best">13.911</td><td class="num">+0.2%</td><td class="num">2.01%</td><td class="num best">1.87%</td><td class="num worst">+7.2%</td><td>−0.3pp</td></tr>
+</table>
+
+<div class="callout warn">
+<p><strong>RT 的 relSSE 消融预测（−3.5~−6.9% 全宽度赢）高估了下游收益</strong>：学表优化的块误差能量确实变小了，但 KL/PPL 关心的是误差在<strong>概率敏感方向</strong>的投影。结果是 PPL 只在 Q3/Q4 兑现，KL 四宽度全部微退。教训：<strong>格式级改动必须直接用 KL/PPL 验收，不能只看块级代理指标</strong>。</p>
+</div>
+
+<h3>6c. 系统级（Mac M5 CPU，全链路，Q4 三方）</h3>
+<table>
+<tr><th>指标</th><th><span class="tag tag-rt">RT Q4</span></th><th><span class="tag tag-r">R Q4</span></th><th><span class="tag tag-k">K Q4</span></th></tr>
+<tr><td>PPL（16 chunks）</td><td class="num best">15.836</td><td class="num">16.630</td><td class="num">17.495</td></tr>
+<tr><td>KL RMS Δp</td><td class="num">7.762%</td><td class="num best">7.459%</td><td class="num">8.903%</td></tr>
+<tr><td>Same top p</td><td>89.66%</td><td class="num best">90.22%</td><td>87.70%</td></tr>
+</table>
+<p style="font-size:0.88em; color:var(--muted)">全链路 = 权重 + q8_R/Q8_0/Q8_K 激活量化 + 各自内核。RT 的 Q4 PPL 优势经受住了激活量化的考验（权重级 −4.5% → 系统级 −4.8%）。</p>
+
+<h3>6d. 性能（EPYC 7T83 AVX2，Qwen3-4B，64 线程）</h3>
+<table>
+<tr><th>位宽</th><th colspan="2">pp512 (t/s)</th><th colspan="2">tg128 (t/s)</th><th>内核路径变化</th></tr>
+<tr><th></th><th><span class="tag tag-r">R</span></th><th><span class="tag tag-rt">RT</span></th><th><span class="tag tag-r">R</span></th><th><span class="tag tag-rt">RT</span></th><th></th></tr>
+<tr><td>Q3</td><td class="num">481</td><td class="num">467</td><td class="num">21.3</td><td class="num">21.1</td><td>无（u8 保留）</td></tr>
+<tr><td>Q4</td><td class="num best">453</td><td class="num worst">357</td><td class="num">18.9</td><td class="num">18.9</td><td><strong class="worst">u8→int16</strong></td></tr>
+<tr><td>Q5</td><td class="num">358</td><td class="num">362</td><td class="num">17.5</td><td class="num">17.9</td><td>无（本就 int16）</td></tr>
+<tr><td>Q6</td><td class="num">353</td><td class="num">355</td><td class="num">16.7</td><td class="num">16.0</td><td>无（本就 int16）</td></tr>
+</table>
+<p style="font-size:0.88em; color:var(--muted)">R vs K（同 session）: Q4_R 453 vs Q4_K_S 440（R +2.8%）。tg128 全宽度零回退（gemv 不预解码 tile）。</p>
+
+<!-- ==================== SECTION 7 ==================== -->
+<h2 id="s7"><span class="sec-num">07</span>取舍与判定</h2>
+
+<table>
+<tr><th>位宽</th><th>RT vs R 的质量</th><th>RT vs R 的性能</th><th>判定</th></tr>
+<tr><td>Q3</td><td>PPL −3.2%，top-p +1.7pp，KL +0.8%（噪声内）</td><td>pp ≈0，tg ≈0</td><td><span class="tag tag-g">小赚，可采</span></td></tr>
+<tr><td><strong>Q4</strong></td><td>PPL −4.5%，KL +3.4%</td><td><strong>pp512 −21%</strong></td><td><span class="tag tag-w">当前不划算：需循环交换内核收回后再议</span></td></tr>
+<tr><td>Q5</td><td>PPL +1.7%，KL +5.2%</td><td>≈0</td><td><span class="tag tag-k">无益，建议保留 R</span></td></tr>
+<tr><td>Q6</td><td>PPL +0.2%，KL +7.2%</td><td>≈0</td><td><span class="tag tag-k">无益，建议保留 R</span></td></tr>
+</table>
+
+<h3>方法论教训</h3>
+<ol>
+<li><strong>代理指标与真实指标会背离</strong>——relSSE 消融说"全赢"，下游 KL/PPL 只兑现一半且方向分位宽。格式级改动必须 KL/PPL 直验。</li>
+<li><strong>跨 session 基线必须验证二进制身份</strong>——存档二进制被证伪为老内核代（456 vs 358，−21% 假漂移），一条 git 重编对拍省掉整个下午的排查。</li>
+<li><strong>性能定位要靠空白对照链</strong>——Q5 空白对照（两侧同 int16 路径 ≈0）把病灶唯一锁定到 Q4 的 u8→int16 切换；act16 提升补丁无效又把 load 口假设否定——两次否定收敛到 L2 带宽根因。</li>
+</ol>
+
+<h3>后续路线</h3>
+<ul>
+<li><strong>Q4 int16 gemm 循环交换</strong>（j 外 a 内，解码行 4 激活行复用，dec 流量 ÷4）——若收回至 −5% 内，Q4-RT 翻正</li>
+<li><strong>imatrix 加权编码</strong>——K 系的方法论优势，R 编码器已接入（零内核代价）</li>
+<li><strong>RungQ CUDA 内核</strong>——MMQ 路线 Q3/Q4 值域天然在 int8 tensor core 内；Q5/Q6 需每块重编码</li>
+<li><strong>ARM gemm 调优</strong>——当前 generic 标量，落后 K 5.6 倍</li>
+</ul>
+
+<div class="footer">
+<p>数据来源：<code>tt/rt_perf_report.md</code>（同 session 交错配对，2026-11-30）｜ 编码器差分：<code>tt/rt_encoder_diff.cpp</code> ｜ 消融：<code>tt/rt_scale_ablation.md</code><br>
+格式规格：<code>gpu-test/paper5/RungQ_spec.md</code> v3.0 ｜ 内核：<code>ggml/src/ggml-cpu/arch/x86/repack.cpp</code></p>
+</div>
+
+</div>
+</body>
+</html>

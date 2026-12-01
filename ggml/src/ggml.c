@@ -8325,19 +8325,10 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_NVFP4:   result = quantize_nvfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
-        case GGML_TYPE_Q3_R:
-        case GGML_TYPE_Q4_R:
-        case GGML_TYPE_Q5_R:
-        case GGML_TYPE_Q6_R: {
-            // the reference quantizers handle one row at a time
-            for (int64_t row = 0; row < nrows; row++) {
-                ggml_from_float_t quantize_row_ref = type_traits[type].from_float_ref;
-                quantize_row_ref(src + start + row * n_per_row,
-                    (char *)dst + (start_row + row) * row_size,
-                    n_per_row);
-            }
-            result = nrows * row_size;
-        } break;
+        case GGML_TYPE_Q3_R:    result = quantize_q3_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q4_R:    result = quantize_q4_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q5_R:    result = quantize_q5_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q6_R:    result = quantize_q6_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
