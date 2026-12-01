@@ -36,7 +36,7 @@ static int g_U = 15;
 static bool g_ceil = false;
 static int64_t g_sample = 128;
 static int g_nth = 10;
-static int  g_learn_mode = 0;   // 0 = enc (production-grid scales + LS), 1 = vmax (RT code window)
+static int  g_learn_mode = 1;   // 0 = enc (production-grid scales + LS), 1 = vmax (RT code window, default)
 static bool g_eval_mode = false;
 static int  g_eval_table[16];
 static int  g_eval_bytes[16];
@@ -261,6 +261,7 @@ static double eval_block(const double * xb, const double * wb, double d, int U, 
     double total = 0.0;
     double tmp[16][64];
     double (*e)[64] = err ? err : tmp;
+    const double d2 = d * d;
     for (int is = 0; is < 16; is++) {
         double sub[8], w8[8];
         for (int j = 0; j < 8; j++) {
@@ -268,6 +269,9 @@ static double eval_block(const double * xb, const double * wb, double d, int U, 
             w8[j] = wb[is * 8 + j];
         }
         eval_sub_all(sub, w8, U, e[is]);
+        // scale err to the original domain: eval_sub_all works on x/d, so the
+        // p-median objective would otherwise be SSE/d², biasing against large-scale blocks
+        for (int c = 0; c < 64; c++) e[is][c] *= d2;
         if (codes) {
             int bc = 0;
             for (int c = 1; c < 64; c++) if (e[is][c] < e[is][bc]) bc = c;
@@ -277,7 +281,7 @@ static double eval_block(const double * xb, const double * wb, double d, int U, 
         for (int c = 1; c < 64; c++) if (e[is][c] < best) best = e[is][c];
         total += best;
     }
-    return total * d * d;
+    return total;
 }
 
 // scale search for the err matrix, per the learning mode; fills err[16][64] at the chosen scale
@@ -289,8 +293,9 @@ static uint8_t search_scale(const double * xb, const double * wb, int U, bool ce
     int codes[16];
 
     if (g_learn_mode == 1) {
-        // vmax mode: codes nearest(amax/120) - 4 .. + 8 of the bias-15 E5M3, no LS rounds
-        const int c0 = vmax_nearest_code(amax / 120.0);
+        // vmax mode: codes nearest(amax / (8*U)) - 4 .. + 8 of the bias-15 E5M3, no LS rounds
+        // the anchor matches the production RT encoder's code-window search for every width
+        const int c0 = vmax_nearest_code(amax / (8.0 * U));
         const int lo = std::max(0, c0 - 4), hi = std::min(0xFE, c0 + 8);
         uint8_t best_b = (uint8_t) lo;
         double best_sse = INFINITY;
@@ -459,11 +464,11 @@ static void process_tensor(const char * path, long data_start, const gtensor & t
                 memcpy(&xf[i], &u, 4);
             }
             if (g_learn_mode == 1 || g_eval_mode) {
-                // vmax mode / eval weights: sigma2 = 2 * mean(x^2) per 128-value block (aligned with R/RT)
-                const int64_t nwin = (ne0 + 127) / 128;
+                // vmax mode / eval weights: sigma2 = 2 * mean(x^2) over 256-value windows (kui.wang q4rt convention)
+                const int64_t nwin = (ne0 + 255) / 256;
                 ws2.assign(nwin > 0 ? nwin : 1, 0.0);
                 for (int64_t w = 0; w < nwin; w++) {
-                    const int64_t a = w * 128, b2 = std::min(ne0, a + 128);
+                    const int64_t a = w * 256, b2 = std::min(ne0, a + 256);
                     double s = 0.0;
                     int64_t n = 0;
                     for (int64_t i = a; i < b2; i++) { s += (double) xf[i] * xf[i]; n++; }
@@ -477,7 +482,7 @@ static void process_tensor(const char * path, long data_start, const gtensor & t
                     sumx2 += xb[j] * xb[j];
                 }
                 const bool enc_w = (g_learn_mode == 1) || g_eval_mode;
-                const double sigma2 = enc_w ? ws2[b] : sumx2 / 128.0;
+                const double sigma2 = enc_w ? ws2[(b * 128) / 256] : sumx2 / 128.0;
                 double ref_blk = 0.0;
                 for (int j = 0; j < 128; j++) {
                     // vmax/eval: his weight convention (av + |x| without an imatrix);
