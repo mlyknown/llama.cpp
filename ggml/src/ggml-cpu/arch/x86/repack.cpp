@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cstdlib> // for qsort
 #include <cstdio>  // for GGML_ASSERT
+#include <vector>
 
 #define GGML_CPU_CLANG_WORKAROUND
 #include "../../repack.h"
@@ -6751,6 +6752,105 @@ static void gemv_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
     }
 }
 
+// sum of two u8 x s8 dots in 4-byte groups -> int32 lanes (u <= 15 here, so maddubs cannot saturate)
+static inline __m256i r_dot_eo(const __m256i & ue, const __m256i & se, const __m256i & uo, const __m256i & so) {
+#if defined(R_DPBUSD)
+    return R_DPBUSD(R_DPBUSD(_mm256_setzero_si256(), ue, se), uo, so);
+#else
+    const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(ue, se), _mm256_maddubs_epi16(uo, so));
+    return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+#endif
+}
+
+// Q4_R gemv: the low/high nibble planes of 32 payload bytes hold the even/odd values of 64, so they
+// are dotted against even/odd-split activations directly; each int32 lane then covers exactly one
+// 8-value subblock. The 16 subblock dots are packed to int16 (|dot| <= 8 * 15 * 128) and the window
+// step/offset are applied with two madd. Activation split and subblock sums are done once per call.
+static void gemv_q4_R_4x4_q8_R_eo(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_R;
+    const int ncols_interleaved = 4;
+
+    assert(n % QK_R == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs); UNUSED(nr);
+
+    const block_q4_R_4 * b_start = (const block_q4_R_4 *) vx;
+    const block_q8_R   * a_start = (const block_q8_R *) vy;
+
+    // per block: [even 0..62, odd 1..63, even 64..126, odd 65..127, packed subblock sums]
+    const size_t act_bytes = (size_t) nb * 5 * sizeof(__m256i);
+    __m256i * act = (__m256i *) ggml_aligned_malloc(act_bytes);
+    std::vector<float> da(nb);
+    if (!act) {
+        gemv_qx_R_4x4_q8_R_avx<r_q4_R>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+
+    const __m256i deint = _mm256_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+                                           0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    for (int l = 0; l < nb; l++) {
+        const int8_t * q = a_start[l].qs;
+        __m256i sums[2];
+        for (int h = 0; h < 2; h++) {
+            // per 32 bytes: in-lane deinterleave, then qwords {ev, ev, od, od}
+            const __m256i x0 = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *) (q + 64 * h)), deint), 0xD8);
+            const __m256i x1 = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *) (q + 64 * h + 32)), deint), 0xD8);
+            const __m256i ev = _mm256_permute2x128_si256(x0, x1, 0x20);
+            const __m256i od = _mm256_permute2x128_si256(x0, x1, 0x31);
+            _mm256_store_si256(act + (size_t) l * 5 + 2 * h + 0, ev);
+            _mm256_store_si256(act + (size_t) l * 5 + 2 * h + 1, od);
+            sums[h] = r_dot_eo(ones8, ev, ones8, od);
+        }
+        // int16 subblock order {0-3, 8-11 | 4-7, 12-15}, the same packing the weight dots get
+        _mm256_store_si256(act + (size_t) l * 5 + 4, _mm256_packs_epi32(sums[0], sums[1]));
+        da[l] = GGML_CPU_FP16_TO_FP32(a_start[l].d);
+    }
+
+    // window bytes (natural subblock order) -> zero-extended int16 in the packed subblock order
+    const __m256i sbperm = _mm256_setr_epi8(0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1,
+                                            4, -1, 5, -1, 6, -1, 7, -1, 12, -1, 13, -1, 14, -1, 15, -1);
+    const __m256i mask_f = _mm256_set1_epi8(0xF);
+
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q4_R_4 * b_ptr = b_start + (size_t) x * nb;
+        __m256 accv[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+
+        for (int l = 0; l < nb; l++) {
+            const __m256i * av = act + (size_t) l * 5;
+            const __m256i e0  = _mm256_load_si256(av + 0);
+            const __m256i o0  = _mm256_load_si256(av + 1);
+            const __m256i e1  = _mm256_load_si256(av + 2);
+            const __m256i o1  = _mm256_load_si256(av + 3);
+            const __m256i a16 = _mm256_load_si256(av + 4);
+            for (int j = 0; j < 4; j++) {
+                __m128i st16, of16;
+                r_window_decode(b_ptr[l].window[j], r_off_lut_4, st16, of16);
+                const __m256i stp = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(st16), sbperm);
+                const __m256i ofp = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(of16), sbperm);
+
+                const __m256i qa = _mm256_loadu_si256((const __m256i *) (b_ptr[l].qs[j]));
+                const __m256i qb = _mm256_loadu_si256((const __m256i *) (b_ptr[l].qs[j] + 32));
+                const __m256i d0 = r_dot_eo(_mm256_and_si256(qa, mask_f), e0, _mm256_and_si256(_mm256_srli_epi16(qa, 4), mask_f), o0);
+                const __m256i d1 = r_dot_eo(_mm256_and_si256(qb, mask_f), e1, _mm256_and_si256(_mm256_srli_epi16(qb, 4), mask_f), o1);
+                const __m256i d16 = _mm256_packs_epi32(d0, d1);
+
+                const __m256i t = _mm256_sub_epi32(_mm256_madd_epi16(d16, stp), _mm256_madd_epi16(a16, ofp));
+                const float sc = q4_R_scale_decode(b_ptr[l].scale[j]) * da[l];
+                accv[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), _mm256_set1_ps(sc), accv[j]);
+            }
+        }
+
+        // lanes -> one sum per row: [r0 r1 r2 r3] after the hadd tree and the 128-bit fold
+        const __m256 h01 = _mm256_hadd_ps(accv[0], accv[1]);
+        const __m256 h23 = _mm256_hadd_ps(accv[2], accv[3]);
+        const __m256 h   = _mm256_hadd_ps(h01, h23);
+        _mm_storeu_ps(s + (size_t) x * ncols_interleaved, _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1)));
+    }
+
+    ggml_aligned_free(act, act_bytes);
+}
+
 template <typename P>
 static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     using tile = typename P::tile;
@@ -6977,7 +7077,7 @@ static bool gemm_qx_R_4x4_q8_R_avx(int n, float * GGML_RESTRICT s, size_t bs, co
 void ggml_gemv_q4_R_4x4_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     {
-        gemv_qx_R_4x4_q8_R_avx<r_q4_R>(n, s, bs, vx, vy, nr, nc);
+        gemv_q4_R_4x4_q8_R_eo(n, s, bs, vx, vy, nr, nc);
         return;
     }
 #endif
