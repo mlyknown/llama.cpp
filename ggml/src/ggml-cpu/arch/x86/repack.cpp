@@ -6541,8 +6541,7 @@ struct r_q4_R {
     static __m256i payload(const tile * b, int l, int j, int c2) {
         return r_nibbles_natural(b[l].qs[j] + 16 * c2);
     }    static constexpr int wbytes = 1;
-    // decode one weight row of one block into signed int8: q * step - off
-    // values in [-120, +120] fit int8; the gemm transfers signs to activations (maddubs path)
+    // decode one weight row of one block into biased payload bytes: q * step + (64 - off)
     static void decode_row(const tile * b, int l, int j, const __m128i & st16, const __m128i & of16, uint8_t * dst) {
         for (int c2 = 0; c2 < 4; c2++) {
             const __m256i q = payload(b, l, j, c2);
@@ -6552,16 +6551,11 @@ struct r_q4_R {
             const __m128i sthi = _mm_shuffle_epi8(st16, r_decsel[c2*2+1]);
             const __m128i oflo = _mm_shuffle_epi8(of16, r_decsel[c2*2]);
             const __m128i ofhi = _mm_shuffle_epi8(of16, r_decsel[c2*2+1]);
-            const __m256i d0 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
-                                                _mm256_cvtepu8_epi16(oflo));
-            const __m256i d1 = _mm256_sub_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
-                                                _mm256_cvtepu8_epi16(ofhi));
-            // pack 32 int16 to 32 int8: signed saturation is a no-op (values in [-120, +120])
-            __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(d0, d1), 0xD8);
-#if R_Q4_BIASED
-            // flipping the sign bit turns int8 w into uint8 w + 128
-            packed = _mm256_xor_si256(packed, _mm256_set1_epi8((char) 0x80));
-#endif
+            const __m256i d0 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qlo), _mm256_cvtepu8_epi16(stlo)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(oflo)));
+            const __m256i d1 = _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(qhi), _mm256_cvtepu8_epi16(sthi)),
+                                                _mm256_sub_epi16(_mm256_set1_epi16(64), _mm256_cvtepu8_epi16(ofhi)));
+            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(d0, d1), 0xD8);
             _mm256_storeu_si256((__m256i *) (dst + c2 * 32), packed);
         }
     }

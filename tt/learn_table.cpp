@@ -2,7 +2,7 @@
 // Two learning modes (--learn-mode), free to explore in this tool:
 //   vmax  production convention: err matrix at E5M3 (bias 15) scale codes
 //         nearest(amax/120) - 4 .. + 8, no LS rounds; with an imatrix, weights
-//         w = imatrix * sqrt(sigma2 + x^2) with sigma2 = 2 * mean(x^2) per 256 values,
+//         w = imatrix * sqrt(sigma2 + x^2) with sigma2 = 2 * mean(x^2) per 128 values,
 //         else w = av + |x| (av = sqrt(sigma2) of the window)
 //   enc   legacy experiment: err matrix at the old production-grid scales (bias-16 E5M3,
 //         all bytes of d0 * mult(j) plus LS rounds); weights per the old production path
@@ -459,11 +459,11 @@ static void process_tensor(const char * path, long data_start, const gtensor & t
                 memcpy(&xf[i], &u, 4);
             }
             if (g_learn_mode == 1 || g_eval_mode) {
-                // vmax mode / eval weights: sigma2 = 2 * mean(x^2) over 256-value windows
-                const int64_t nwin = (ne0 + 255) / 256;
+                // vmax mode / eval weights: sigma2 = 2 * mean(x^2) per 128-value block (aligned with R/RT)
+                const int64_t nwin = (ne0 + 127) / 128;
                 ws2.assign(nwin > 0 ? nwin : 1, 0.0);
                 for (int64_t w = 0; w < nwin; w++) {
-                    const int64_t a = w * 256, b2 = std::min(ne0, a + 256);
+                    const int64_t a = w * 128, b2 = std::min(ne0, a + 128);
                     double s = 0.0;
                     int64_t n = 0;
                     for (int64_t i = a; i < b2; i++) { s += (double) xf[i] * xf[i]; n++; }
@@ -477,7 +477,7 @@ static void process_tensor(const char * path, long data_start, const gtensor & t
                     sumx2 += xb[j] * xb[j];
                 }
                 const bool enc_w = (g_learn_mode == 1) || g_eval_mode;
-                const double sigma2 = enc_w ? ws2[(b * 128) / 256] : sumx2 / 128.0;
+                const double sigma2 = enc_w ? ws2[b] : sumx2 / 128.0;
                 double ref_blk = 0.0;
                 for (int j = 0; j < 128; j++) {
                     // vmax/eval: his weight convention (av + |x| without an imatrix);

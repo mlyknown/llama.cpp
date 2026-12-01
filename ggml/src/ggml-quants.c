@@ -1791,15 +1791,24 @@ static void q_R_quantize_block(const float * GGML_RESTRICT xb, int U, bool ceil_
     }
     const double d0 = amax / (4.0 * U);
 
-    // K-style per-value weights: w_j = imatrix_j * sqrt(sigma2 + x_j^2), sigma2 = mean square of the block
+    // K-style per-value weights (Q4_K convention): w_j = imatrix_j * sqrt(sigma2 + x_j^2),
+    // sigma2 = 2 * mean(x^2) over the 128-value block (window = block size, Q4_K principle).
+    // Without an imatrix: w_j = av + |x_j| (Q4_K's value-dependent fallback)
     float wbuf[QK_R];
     const float * qw = NULL;
-    if (quant_weights) {
+    {
         double sumx2 = 0.0;
         for (int j = 0; j < QK_R; j++) sumx2 += (double)xb[j]*xb[j];
-        const float sigma2 = (float)(sumx2 / QK_R);
-        for (int j = 0; j < QK_R; j++) {
-            wbuf[j] = quant_weights[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+        const float sigma2 = (float)(2.0 * sumx2 / QK_R);
+        if (quant_weights) {
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = quant_weights[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            }
+        } else {
+            const float av = sqrtf(sigma2);
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = av + fabsf(xb[j]);
+            }
         }
         qw = wbuf;
     }
@@ -6447,15 +6456,15 @@ static inline double q_RT_round_half_even(double v) {
 // per 8-value group, the table entry of minimum weighted SSE, clamped, plain scan
 // returns the block SSE in the original domain, fills the winning code per subblock
 // qw: per-value weights in the original domain (imatrix-weighted, or av + |x| when unweighted)
-static double q_RT_eval_block(const float * GGML_RESTRICT xb, double d, int U, const float * GGML_RESTRICT qw, uint8_t * codes) {
+static double q_RT_eval_block(const float * GGML_RESTRICT xb, double d, int U, const uint8_t * GGML_RESTRICT step_tab, const uint8_t * GGML_RESTRICT nw_tab, const float * GGML_RESTRICT qw, uint8_t * codes) {
     double sse_blk = 0.0;
 
     for (int is = 0; is < QK_R/8; is++) {
         double best_sse = INFINITY;
         int best_code = 0;
         for (int code = 0; code < 16; code++) {
-            const double lo = -(double)U * ggml_rt4_nw[code];
-            const double step = (double) ggml_rt4_step[code];
+            const double lo = -(double)U * nw_tab[code];
+            const double step = (double) step_tab[code];
             double sse = 0.0;
             for (int j = 0; j < 8; j++) {
                 const double sub = (double)xb[is*8 + j] / d;
@@ -6482,9 +6491,9 @@ static double q_RT_eval_block(const float * GGML_RESTRICT xb, double d, int U, c
 //   scale: E5M3 codes nearest(amax / (8*U)) - 4 .. + 8, full scan, no LS rounds
 //   per 8-value group: the table entry of minimum weighted SSE (clamped)
 // fills the E5M3 scale byte, the 8-byte window field and the integer payloads in [0, U]
-// weights: with an imatrix w = imatrix * sqrt(sigma2_win + x^2), else w = sqrt(sigma2_win) + |x|,
-// where sigma2_win = 2 * mean(x^2) over the 256-value window (supplied by the caller)
-static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, double sigma2_win,
+// weights: with an imatrix w = imatrix * sqrt(sigma2 + x^2), else w = sqrt(sigma2) + |x|,
+// where sigma2 = 2 * mean(x^2) over the 128-value block (window = block size, same as R)
+static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, const uint8_t * step_tab, const uint8_t * nw_tab,
                                const float * GGML_RESTRICT quant_weights,
                                uint8_t * scale_out, uint8_t * window_out, int * q) {
     q_RT_init_e5m3_table();
@@ -6495,19 +6504,26 @@ static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, double si
         if (ax > amax) amax = ax;
     }
 
+    // K-style per-value weights (Q4_K convention, aligned with R):
+    // sigma2 = 2 * mean(x^2) over the 128-value block (window = block size)
     float wbuf[QK_R];
     const float * qw = NULL;
-    if (quant_weights) {
-        for (int j = 0; j < QK_R; j++) {
-            wbuf[j] = quant_weights[j] * sqrtf((float) sigma2_win + xb[j]*xb[j]);
+    {
+        double sumx2 = 0.0;
+        for (int j = 0; j < QK_R; j++) sumx2 += (double)xb[j]*xb[j];
+        const float sigma2 = (float)(2.0 * sumx2 / QK_R);
+        if (quant_weights) {
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = quant_weights[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            }
+        } else {
+            const float av = sqrtf(sigma2);
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = av + fabsf(xb[j]);
+            }
         }
-    } else {
-        const float av = sqrtf((float) sigma2_win);
-        for (int j = 0; j < QK_R; j++) {
-            wbuf[j] = av + fabsf(xb[j]);
-        }
+        qw = wbuf;
     }
-    qw = wbuf;
 
     const int c0 = q_RT_e5m3_nearest(amax / (8.0 * U));
     const int lo = c0 > 4 ? c0 - 4 : 0;
@@ -6518,7 +6534,7 @@ static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, double si
     double best_sse = INFINITY;
     for (int c = lo; c <= hi; c++) {
         uint8_t codes[16];
-        const double sse = q_RT_eval_block(xb, (double)q_RT_e5m3_table[c], U, qw, codes);
+        const double sse = q_RT_eval_block(xb, (double)q_RT_e5m3_table[c], U, step_tab, nw_tab, qw, codes);
         if (sse < best_sse) {
             best_sse = sse;
             best_b = (uint8_t) c;
@@ -6533,8 +6549,8 @@ static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, double si
         const int code = best_codes[is];
         if (is % 2 == 0) window_out[is / 2] |= (uint8_t)(code & 0xF);
         else             window_out[is / 2] |= (uint8_t)((code & 0xF) << 4);
-        const double lo = -(double)U * ggml_rt4_nw[code];
-        const double step = (double) ggml_rt4_step[code];
+        const double lo = -(double)U * nw_tab[code];
+        const double step = (double) step_tab[code];
         for (int j = 0; j < 8; j++) {
             const double sub = (double)xb[is*8 + j] / d;
             double u = q_RT_round_half_even((sub - lo) / step);
@@ -6550,21 +6566,9 @@ static void q_RT_quantize_block(const float * GGML_RESTRICT xb, int U, double si
 static void quantize_row_q3_RT_impl(const float * GGML_RESTRICT x, block_q3_RT * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
     assert(k % QK_R == 0);
     const int64_t nb = k / QK_R;
-    int64_t sigma2_win_id = -1;
-    double sigma2_win = 0.0;
     for (int64_t ib = 0; ib < nb; ib++) {
-        // sigma2 = 2 * mean(x^2) over the 256-value window containing this block
-        const int64_t win = (ib * QK_R) / 256;
-        if (win != sigma2_win_id) {
-            sigma2_win_id = win;
-            const int64_t i0 = win * 256;
-            const int64_t m = k - i0 < 256 ? k - i0 : 256;
-            double sx2 = 0.0;
-            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
-            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
-        }
         int q[QK_R];
-        q_RT_quantize_block(x + ib * QK_R, 7, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        q_RT_quantize_block(x + ib * QK_R, 7, ggml_rt3_step, ggml_rt3_nw, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
         memset(y[ib].q2, 0, QK_R/4);
         memset(y[ib].q1, 0, QK_R/8);
         for (int i = 0; i < QK_R; i++) {
@@ -6610,8 +6614,8 @@ void dequantize_row_q3_RT(const block_q3_RT * GGML_RESTRICT x, float * GGML_REST
 
         for (int is = 0; is < QK_R/8; is++) {
             const int code = q_RT_window_code(b->window, is);
-            const float step = (float)(ggml_rt4_pw[code] + ggml_rt4_nw[code]);
-            const float off  = 7.0f * ggml_rt4_nw[code];
+            const float step = (float)(ggml_rt3_pw[code] + ggml_rt3_nw[code]);
+            const float off  = 7.0f * ggml_rt3_nw[code];
 
             for (int j = 0; j < 8; j++) {
                 const int idx = is * 8 + j;
@@ -6628,21 +6632,9 @@ void dequantize_row_q3_RT(const block_q3_RT * GGML_RESTRICT x, float * GGML_REST
 static void quantize_row_q4_RT_impl(const float * GGML_RESTRICT x, block_q4_RT * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
     assert(k % QK_R == 0);
     const int64_t nb = k / QK_R;
-    int64_t sigma2_win_id = -1;
-    double sigma2_win = 0.0;
     for (int64_t ib = 0; ib < nb; ib++) {
-        // sigma2 = 2 * mean(x^2) over the 256-value window containing this block
-        const int64_t win = (ib * QK_R) / 256;
-        if (win != sigma2_win_id) {
-            sigma2_win_id = win;
-            const int64_t i0 = win * 256;
-            const int64_t m = k - i0 < 256 ? k - i0 : 256;
-            double sx2 = 0.0;
-            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
-            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
-        }
         int q[QK_R];
-        q_RT_quantize_block(x + ib * QK_R, 15, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        q_RT_quantize_block(x + ib * QK_R, 15, ggml_rt4_step, ggml_rt4_nw, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
         memset(y[ib].qs, 0, QK_R/2);
         for (int i = 0; i < QK_R; i++) {
             y[ib].qs[i/2] |= (uint8_t)((q[i] & 0xF) << (4 * (i % 2)));
@@ -6703,21 +6695,9 @@ void dequantize_row_q4_RT(const block_q4_RT * GGML_RESTRICT x, float * GGML_REST
 static void quantize_row_q5_RT_impl(const float * GGML_RESTRICT x, block_q5_RT * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
     assert(k % QK_R == 0);
     const int64_t nb = k / QK_R;
-    int64_t sigma2_win_id = -1;
-    double sigma2_win = 0.0;
     for (int64_t ib = 0; ib < nb; ib++) {
-        // sigma2 = 2 * mean(x^2) over the 256-value window containing this block
-        const int64_t win = (ib * QK_R) / 256;
-        if (win != sigma2_win_id) {
-            sigma2_win_id = win;
-            const int64_t i0 = win * 256;
-            const int64_t m = k - i0 < 256 ? k - i0 : 256;
-            double sx2 = 0.0;
-            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
-            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
-        }
         int q[QK_R];
-        q_RT_quantize_block(x + ib * QK_R, 31, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        q_RT_quantize_block(x + ib * QK_R, 31, ggml_rt5_step, ggml_rt5_nw, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
         memset(y[ib].qs, 0, QK_R/2);
         memset(y[ib].qh, 0, QK_R/8);
         for (int i = 0; i < QK_R; i++) {
@@ -6763,8 +6743,8 @@ void dequantize_row_q5_RT(const block_q5_RT * GGML_RESTRICT x, float * GGML_REST
 
         for (int is = 0; is < QK_R/8; is++) {
             const int code = q_RT_window_code(b->window, is);
-            const float step = (float)(ggml_rt4_pw[code] + ggml_rt4_nw[code]);
-            const float off  = 31.0f * ggml_rt4_nw[code];
+            const float step = (float)(ggml_rt5_pw[code] + ggml_rt5_nw[code]);
+            const float off  = 31.0f * ggml_rt5_nw[code];
 
             for (int j = 0; j < 8; j++) {
                 const int idx = is * 8 + j;
@@ -6781,21 +6761,9 @@ void dequantize_row_q5_RT(const block_q5_RT * GGML_RESTRICT x, float * GGML_REST
 static void quantize_row_q6_RT_impl(const float * GGML_RESTRICT x, block_q6_RT * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
     assert(k % QK_R == 0);
     const int64_t nb = k / QK_R;
-    int64_t sigma2_win_id = -1;
-    double sigma2_win = 0.0;
     for (int64_t ib = 0; ib < nb; ib++) {
-        // sigma2 = 2 * mean(x^2) over the 256-value window containing this block
-        const int64_t win = (ib * QK_R) / 256;
-        if (win != sigma2_win_id) {
-            sigma2_win_id = win;
-            const int64_t i0 = win * 256;
-            const int64_t m = k - i0 < 256 ? k - i0 : 256;
-            double sx2 = 0.0;
-            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
-            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
-        }
         int q[QK_R];
-        q_RT_quantize_block(x + ib * QK_R, 63, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        q_RT_quantize_block(x + ib * QK_R, 63, ggml_rt6_step, ggml_rt6_nw, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
         memset(y[ib].qs, 0, QK_R/2);
         memset(y[ib].qh, 0, QK_R/4);
         for (int i = 0; i < QK_R; i++) {
@@ -6841,8 +6809,8 @@ void dequantize_row_q6_RT(const block_q6_RT * GGML_RESTRICT x, float * GGML_REST
 
         for (int is = 0; is < QK_R/8; is++) {
             const int code = q_RT_window_code(b->window, is);
-            const float step = (float)(ggml_rt4_pw[code] + ggml_rt4_nw[code]);
-            const float off  = 63.0f * ggml_rt4_nw[code];
+            const float step = (float)(ggml_rt6_pw[code] + ggml_rt6_nw[code]);
+            const float off  = 63.0f * ggml_rt6_nw[code];
 
             for (int j = 0; j < 8; j++) {
                 const int idx = is * 8 + j;
