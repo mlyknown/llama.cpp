@@ -91,8 +91,6 @@
 // repack.cpp
 #define ggml_gemv_q3_R_4x4_q8_R_generic ggml_gemv_q3_R_4x4_q8_R
 #define ggml_gemm_q3_R_4x4_q8_R_generic ggml_gemm_q3_R_4x4_q8_R
-#define ggml_gemv_q4_R_4x4_q8_R_generic ggml_gemv_q4_R_4x4_q8_R
-#define ggml_gemm_q4_R_4x4_q8_R_generic ggml_gemm_q4_R_4x4_q8_R
 #define ggml_gemv_q5_R_4x4_q8_R_generic ggml_gemv_q5_R_4x4_q8_R
 #define ggml_gemm_q5_R_4x4_q8_R_generic ggml_gemm_q5_R_4x4_q8_R
 #define ggml_gemv_q6_R_4x4_q8_R_generic ggml_gemv_q6_R_4x4_q8_R
