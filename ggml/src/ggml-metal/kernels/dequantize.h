@@ -470,9 +470,9 @@ static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q
                  : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)), uchar((q[j+4+k] >> 4) | ((q[j-0+k] & 0xc0) >> 2))};
 }
 
-// Qx_R block scale, unsigned E5M3: 2^(E-16) * (1 + M/8)
+// Qx_R block scale, unsigned E5M3 with bias 15: 2^(E-15) * (1 + M/8), matches q4_R_scale_decode
 static inline float q_R_scale_f(uchar s) {
-    return as_type<float>((uint(s >> 3) + 111u) << 23 | uint(s & 7) << 20);
+    return as_type<float>((uint(s >> 3) + 112u) << 23 | uint(s & 7) << 20);
 }
 
 // 16 consecutive values (subblocks 2*il and 2*il + 1) of a Q4_R block: (q * (pw + nw) - 15 * nw) * d

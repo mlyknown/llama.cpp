@@ -1573,10 +1573,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
     }
 
-    // of the Qx_R family only Q4_R has Metal kernels
+    // of the Qx_R family only Q4_R has Metal kernels (the RT types need the model's own window table)
     for (size_t i = 0; i < 3; ++i) {
-        if (op->src[i] != NULL && (op->src[i]->type == GGML_TYPE_Q3_R || op->src[i]->type == GGML_TYPE_Q5_R || op->src[i]->type == GGML_TYPE_Q6_R)) {
-            return false;
+        if (op->src[i] == NULL) {
+            continue;
+        }
+        switch (op->src[i]->type) {
+            case GGML_TYPE_Q3_R:
+            case GGML_TYPE_Q5_R:
+            case GGML_TYPE_Q6_R:
+            case GGML_TYPE_Q3_RT:
+            case GGML_TYPE_Q4_RT:
+            case GGML_TYPE_Q5_RT:
+            case GGML_TYPE_Q6_RT:
+            case GGML_TYPE_Q8_R:
+                return false;
+            default:
+                break;
         }
     }
 
