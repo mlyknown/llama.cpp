@@ -4826,8 +4826,9 @@ void ggml_vec_dot_q4_RT_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
             const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));
             const __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(t), _mm_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)));
-            const __m128 h = _mm_hadd_ps(f, f);
-            acc8 = _mm256_add_ps(acc8, _mm256_setr_m128(_mm_hadd_ps(h, h), _mm_setzero_ps()));
+            // accumulate the 4 subblock partials as they are: the final reduction sums the lanes
+            // (pre-reducing with hadd left the total in all 4 lanes, so it was counted 4 times)
+            acc8 = _mm256_add_ps(acc8, _mm256_setr_m128(f, _mm_setzero_ps()));
         }
     }
 
