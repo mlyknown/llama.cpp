@@ -419,6 +419,18 @@ typedef struct {
 } block_q6_R;
 static_assert(sizeof(block_q6_R) == 1 + QK_R/16 + QK_R/2 + QK_R/4, "wrong q6_R block size/padding");
 
+// Q8_R activation block for the R-family: 128 values matching one R weight block.
+// One fp16 scale and one precomputed block sum; same row size as q8_0 (4 * 34 bytes), so the
+// work buffer stride is unchanged. The gemv path consumes single blocks, the gemm path 4-row tiles.
+typedef struct {
+    int32_t   bsum;        // sum of the 128 quantized values, for the weight bias correction
+    ggml_half d;           // scale of the 128 quantized values
+    uint8_t   pad[2];      // 136 bytes total, qs 8-byte aligned
+    int8_t    qs[128];     // 128 values, row-major
+} block_q8_R;
+static_assert(sizeof(block_q8_R) == 4 * sizeof(block_q8_0), "wrong q8_R block size/padding");
+#define QK8_R 128
+
 // (Almost) "true" 2-bit quantization.
 // Due to the need to use blocks as per ggml design, it ends up using
 // 2.0625 bpw because of the 16-bit scale for each block of 256.

@@ -38,6 +38,10 @@
 #define ggml_vec_dot_q4_R_q8_0_generic ggml_vec_dot_q4_R_q8_0
 #define ggml_vec_dot_q5_R_q8_0_generic ggml_vec_dot_q5_R_q8_0
 #define ggml_vec_dot_q6_R_q8_0_generic ggml_vec_dot_q6_R_q8_0
+#define ggml_vec_dot_q3_R_q8_R_generic ggml_vec_dot_q3_R_q8_R
+#define ggml_vec_dot_q4_R_q8_R_generic ggml_vec_dot_q4_R_q8_R
+#define ggml_vec_dot_q5_R_q8_R_generic ggml_vec_dot_q5_R_q8_R
+#define ggml_vec_dot_q6_R_q8_R_generic ggml_vec_dot_q6_R_q8_R
 // repack.cpp
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8

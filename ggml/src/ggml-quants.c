@@ -5800,6 +5800,57 @@ size_t quantize_q6_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
 }
 
 
+// ====================== Q8_R: R-family activation block ======================
+
+void quantize_row_q8_R_ref(const float * GGML_RESTRICT x, block_q8_R * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK8_R == 0);
+    const int64_t nb = k / QK8_R;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_R; j++) {
+            const float v = x[i * QK8_R + j];
+            amax = MAX(amax, fabsf(v));
+        }
+
+        const float d = amax / ((float)(1 << 7) - 1);
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        float sum = 0.0f;
+        if (d != 0.0f) {
+            for (int j = 0; j < QK8_R; j++) {
+                const float x0 = x[i * QK8_R + j] * (1.0f / d);
+                const int8_t q = (int8_t) MIN(127, MAX(-128, nearest_int(x0)));
+                y[i].qs[j] = q;
+                sum += (float)q;
+            }
+        } else {
+            memset(y[i].qs, 0, QK8_R);
+        }
+        y[i].bsum = (int32_t)sum;
+    }
+}
+
+size_t quantize_q8_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    GGML_UNUSED(quant_weights);
+    size_t row_size = ggml_row_size(GGML_TYPE_Q8_R, n_per_row);
+    quantize_row_q8_R_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * row_size;
+}
+
+void dequantize_row_q8_R(const block_q8_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK8_R == 0);
+    const int64_t nb = k / QK8_R;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK8_R; j++) {
+            y[i * QK8_R + j] = x[i].qs[j] * d;
+        }
+    }
+}
+
+
 static inline int q_R_window_code(const uint8_t * window, int is) {
     return (is % 2 == 0) ? (window[is / 2] & 0xF) : (window[is / 2] >> 4);
 }
@@ -6007,6 +6058,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     fprintf(stderr, "%s: found %d infinities in row of %zu BF16 values\n", __func__, infs, nb);
                     return false;
                 }
+            } break;
+        case GGML_TYPE_Q8_R:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_q8_R, data, nb);
             } break;
         case GGML_TYPE_Q3_R:
         case GGML_TYPE_Q4_R:

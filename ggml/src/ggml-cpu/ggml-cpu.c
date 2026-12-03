@@ -345,26 +345,26 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_Q3_R] = {
         .from_float               = quantize_row_q3_R,
-        .vec_dot                  = ggml_vec_dot_q3_R_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .vec_dot                  = ggml_vec_dot_q3_R_q8_R,
+        .vec_dot_type             = GGML_TYPE_Q8_R,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q4_R] = {
         .from_float               = quantize_row_q4_R,
-        .vec_dot                  = ggml_vec_dot_q4_R_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .vec_dot                  = ggml_vec_dot_q4_R_q8_R,
+        .vec_dot_type             = GGML_TYPE_Q8_R,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q5_R] = {
         .from_float               = quantize_row_q5_R,
-        .vec_dot                  = ggml_vec_dot_q5_R_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .vec_dot                  = ggml_vec_dot_q5_R_q8_R,
+        .vec_dot_type             = GGML_TYPE_Q8_R,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q6_R] = {
         .from_float               = quantize_row_q6_R,
-        .vec_dot                  = ggml_vec_dot_q6_R_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .vec_dot                  = ggml_vec_dot_q6_R_q8_R,
+        .vec_dot_type             = GGML_TYPE_Q8_R,
         .nrows                    = 1,
     },
     [GGML_TYPE_IQ2_XXS] = {
@@ -424,6 +424,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_Q8_K] = {
         .from_float               = quantize_row_q8_K,
+    },
+    [GGML_TYPE_Q8_R] = {
+        .from_float               = quantize_row_q8_R,
+        .vec_dot                  = NULL, // consumed via R-family kernels
+        .vec_dot_type             = GGML_TYPE_COUNT, // not a weight type
+        .nrows                    = 1,
     },
     [GGML_TYPE_BF16] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_bf16,

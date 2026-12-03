@@ -1581,3 +1581,167 @@ void ggml_vec_dot_q6_R_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 
     *s = sumf;
 }}
+
+// ============================ R-family gemv with Q8_R activations
+
+void quantize_row_q8_R(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q8_R_ref(x, (block_q8_R *) y, k);
+}
+
+void ggml_vec_dot_q3_R_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const int nb = n / QK_R;
+    const block_q3_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d  = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        int sumi = 0;
+        for (int is = 0; is < 16; ++is) {
+            const int code = (is % 2 == 0) ? (x[ib].window[is/2] & 0xF) : (x[ib].window[is/2] >> 4);
+            const int step = kR4pw[code] + kR4nw[code];
+            const int off  = 7 * kR4nw[code];
+
+            int dot = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = is*8 + j;
+                const int lo = (x[ib].q2[idx/4] >> (2*(idx%4))) & 3;
+                const int hi = (x[ib].q1[idx/8] >> (idx%8)) & 1;
+                const int q  = lo | (hi << 2);
+                dot += (q * step - off) * y[ib].qs[idx];
+            }
+            sumi += dot;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_q4_R_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const int nb = n / QK_R;
+    const block_q4_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d  = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        int sumi = 0;
+        for (int is = 0; is < 16; ++is) {
+            const int code = (is % 2 == 0) ? (x[ib].window[is/2] & 0xF) : (x[ib].window[is/2] >> 4);
+            const int step = kR4pw[code] + kR4nw[code];
+            const int off  = 15 * kR4nw[code];
+
+            int dot = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = is*8 + j;
+                const int q = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+                dot += (q * step - off) * y[ib].qs[idx];
+            }
+            sumi += dot;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_q5_R_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const int nb = n / QK_R;
+    const block_q5_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d  = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        int sumi = 0;
+        for (int is = 0; is < 16; ++is) {
+            const int code = (is % 2 == 0) ? (x[ib].window[is/2] & 0xF) : (x[ib].window[is/2] >> 4);
+            const int step = kR4pw[code] + kR4nw[code];
+            const int off  = 31 * kR4nw[code];
+
+            int dot = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = is*8 + j;
+                const int lo = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+                const int hi = (x[ib].qh[idx/8] >> (idx%8)) & 1;
+                const int q  = lo | (hi << 4);
+                dot += (q * step - off) * y[ib].qs[idx];
+            }
+            sumi += dot;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_q6_R_q8_R_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const int nb = n / QK_R;
+    const block_q6_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d  = q4_R_scale_decode(x[ib].scale);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        int sumi = 0;
+        for (int is = 0; is < 16; ++is) {
+            const int code = (is % 2 == 0) ? (x[ib].window[is/2] & 0xF) : (x[ib].window[is/2] >> 4);
+            const int step = kR4pw[code] + kR4nw[code];
+            const int off  = 63 * kR4nw[code];
+
+            int dot = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int idx = is*8 + j;
+                const int lo = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+                const int hi = (x[ib].qh[idx/4] >> (2*(idx%4))) & 3;
+                const int q  = lo | (hi << 4);
+                dot += (q * step - off) * y[ib].qs[idx];
+            }
+            sumi += dot;
+        }
+        sumf += (float) sumi * d * dy;
+    }
+
+    *s = sumf;
+}

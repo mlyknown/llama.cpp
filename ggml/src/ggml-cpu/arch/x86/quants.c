@@ -4206,3 +4206,174 @@ void ggml_vec_dot_q5_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 void ggml_vec_dot_q6_R_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     ggml_vec_dot_q6_R_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 }
+
+// ============================ R-family gemv with Q8_R activations
+
+#if defined(__AVX2__)
+// 16 nibble bytes -> 32 payload bytes, natural value order
+static inline __m256i q_R_nibbles_natural(const uint8_t * ptr) {
+    const __m128i w  = _mm_loadu_si128((const __m128i *) ptr);
+    const __m128i lo = _mm_and_si128(w, _mm_set1_epi8(0xF));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(w, 4), _mm_set1_epi8(0xF));
+    return MM256_SET_M128I(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+}
+
+// 8 bytes, two bits per value -> 32 payload bytes, natural value order
+static inline __m256i q_R_twobits_natural(const uint8_t * ptr) {
+    const __m128i v  = _mm_loadl_epi64((const __m128i *) ptr);
+    const __m128i f0 = _mm_and_si128(v, _mm_set1_epi8(3));
+    const __m128i f1 = _mm_and_si128(_mm_srli_epi16(v, 2), _mm_set1_epi8(3));
+    const __m128i f2 = _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi8(3));
+    const __m128i f3 = _mm_and_si128(_mm_srli_epi16(v, 6), _mm_set1_epi8(3));
+    const __m128i a12 = _mm_unpacklo_epi8(f0, f1);
+    const __m128i b12 = _mm_unpacklo_epi8(f2, f3);
+    return MM256_SET_M128I(_mm_unpackhi_epi16(a12, b12), _mm_unpacklo_epi16(a12, b12));
+}
+
+// 4 bytes, one bit per value -> 32 payload bytes (0/1), natural value order
+static inline __m256i q_R_onebits_natural(const uint8_t * ptr) {
+    int32_t w;
+    memcpy(&w, ptr, 4);
+    const __m256i bits = _mm256_set1_epi32(w);
+    const __m256i one  = _mm256_set1_epi32(1);
+    const __m256i g0 = _mm256_and_si256(_mm256_srlv_epi32(bits, _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), one);
+    const __m256i g1 = _mm256_and_si256(_mm256_srlv_epi32(bits, _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15)), one);
+    const __m256i g2 = _mm256_and_si256(_mm256_srlv_epi32(bits, _mm256_setr_epi32(16, 17, 18, 19, 20, 21, 22, 23)), one);
+    const __m256i g3 = _mm256_and_si256(_mm256_srlv_epi32(bits, _mm256_setr_epi32(24, 25, 26, 27, 28, 29, 30, 31)), one);
+    const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(g0, g1), 0xD8);
+    const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(g2, g3), 0xD8);
+    return _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+}
+
+// window code -> step = pw + nw and offset byte U * nw
+static inline void q_R_window_luts(int u, __m128i * step_lut, __m128i * off_lut) {
+    const __m128i pw = _mm_loadu_si128((const __m128i *) kR4pw);
+    const __m128i nw = _mm_loadu_si128((const __m128i *) kR4nw);
+    *step_lut = _mm_add_epi8(pw, nw);
+    const __m128i lo = _mm_mullo_epi16(_mm_cvtepu8_epi16(nw), _mm_set1_epi16(u));
+    const __m128i hi = _mm_mullo_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(nw, 8)), _mm_set1_epi16(u));
+    *off_lut = _mm_packus_epi16(lo, hi);
+}
+#endif
+
+// shared AVX2 body for all R widths: per 32-value chunk, maddubs of the payload
+// bytes with the activation bytes gives 4 subblock lane sums; a second maddubs
+// with ones gives the per-subblock activation sums; step/off corrections apply
+// per lane, and the whole block accumulates with a single scale per block
+#define R_Q8_R_AVX2_BODY(PAYLOAD, U)                                                              \
+    const __m256i ones8  = _mm256_set1_epi8(1);                                                    \
+    const __m256i ones16 = _mm256_set1_epi16(1);                                                   \
+    const __m128i mask_f = _mm_set1_epi8(0xF);                                                     \
+    __m128i step_lut, off_lut;                                                                     \
+    q_R_window_luts(U, &step_lut, &off_lut);                                                       \
+    __m128 acc = _mm_setzero_ps();                                                                 \
+    for (int64_t ib = 0; ib < nb; ++ib) {                                                          \
+        const float d  = q4_R_scale_decode(x[ib].scale);                                           \
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);                                           \
+        const __m128i w8   = _mm_loadl_epi64((const __m128i *) x[ib].window);                       \
+        const __m128i w16  = _mm_unpacklo_epi8(_mm_and_si128(w8, mask_f),                          \
+                                              _mm_and_si128(_mm_srli_epi16(w8, 4), mask_f));        \
+        const __m128i step16 = _mm_shuffle_epi8(step_lut, w16);                                     \
+        const __m128i off16  = _mm_shuffle_epi8(off_lut, w16);                                      \
+        const __m128i st8[4] = { step16, _mm_bsrli_si128(step16, 4),                                \
+                                _mm_bsrli_si128(step16, 8), _mm_bsrli_si128(step16, 12) };          \
+        const __m128i of8[4] = { off16, _mm_bsrli_si128(off16, 4),                                  \
+                                _mm_bsrli_si128(off16, 8), _mm_bsrli_si128(off16, 12) };           \
+        for (int c2 = 0; c2 < 4; ++c2) {                                                           \
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *) (y[ib].qs + 32*c2));            \
+            const __m256i s16 = _mm256_maddubs_epi16(ones8, q8);                                    \
+            const __m256i sums = _mm256_madd_epi16(s16, ones16);                                    \
+            const __m128i sum = _mm_hadd_epi32(_mm256_castsi256_si128(sums),                       \
+                                                _mm256_extracti128_si256(sums, 1));                \
+            const __m256i merged = PAYLOAD(x[ib], c2);                                             \
+            const __m256i p16 = _mm256_maddubs_epi16(merged, q8);                                   \
+            const __m256i dots = _mm256_madd_epi16(p16, ones16);                                   \
+            const __m128i dot = _mm_hadd_epi32(_mm256_castsi256_si128(dots),                       \
+                                                _mm256_extracti128_si256(dots, 1));                \
+            const __m128i st = _mm_cvtepu8_epi32(st8[c2]);                                          \
+            const __m128i of = _mm_cvtepu8_epi32(of8[c2]);                                          \
+            const __m128i t = _mm_sub_epi32(_mm_mullo_epi32(dot, st), _mm_mullo_epi32(sum, of));    \
+            acc = _mm_fmadd_ps(_mm_set1_ps(d * dy), _mm_cvtepi32_ps(t), acc);                      \
+        }                                                                                          \
+    }                                                                                              \
+    acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));                                                 \
+    sumf = _mm_cvtss_f32(_mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1)));
+
+void ggml_vec_dot_q3_R_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q3_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+#if defined(__AVX2__)
+#define Q3R_PAYLOAD(xb, c2) _mm256_or_si256(q_R_twobits_natural((xb).q2 + 8*c2),                     \
+    _mm256_slli_epi16(q_R_onebits_natural((xb).q1 + 4*c2), 2))
+    R_Q8_R_AVX2_BODY(Q3R_PAYLOAD, 7)
+#undef Q3R_PAYLOAD
+#else
+    ggml_vec_dot_q3_R_q8_R_generic(n, s, bs, vx, bx, vy, by, nrc);
+    return;
+#endif
+    *s = sumf;
+}
+
+void ggml_vec_dot_q4_R_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q4_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+#if defined(__AVX2__)
+#define Q4R_PAYLOAD(xb, c2) q_R_nibbles_natural((xb).qs + 16*c2)
+    R_Q8_R_AVX2_BODY(Q4R_PAYLOAD, 15)
+#undef Q4R_PAYLOAD
+#else
+    ggml_vec_dot_q4_R_q8_R_generic(n, s, bs, vx, bx, vy, by, nrc);
+    return;
+#endif
+    *s = sumf;
+}
+
+void ggml_vec_dot_q5_R_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q5_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+#if defined(__AVX2__)
+#define Q5R_PAYLOAD(xb, c2) _mm256_or_si256(q_R_nibbles_natural((xb).qs + 16*c2),                   \
+    _mm256_slli_epi16(q_R_onebits_natural((xb).qh + 4*c2), 4))
+    R_Q8_R_AVX2_BODY(Q5R_PAYLOAD, 31)
+#undef Q5R_PAYLOAD
+#else
+    ggml_vec_dot_q5_R_q8_R_generic(n, s, bs, vx, bx, vy, by, nrc);
+    return;
+#endif
+    *s = sumf;
+}
+
+void ggml_vec_dot_q6_R_q8_R(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int64_t nb = n / QK_R;
+    assert(n % QK_R == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_q6_R * GGML_RESTRICT x = vx;
+    const block_q8_R * GGML_RESTRICT y = vy;
+    float sumf = 0;
+#if defined(__AVX2__)
+#define Q6R_PAYLOAD(xb, c2) _mm256_or_si256(q_R_nibbles_natural((xb).qs + 16*c2),                   \
+    _mm256_slli_epi16(q_R_twobits_natural((xb).qh + 8*c2), 4))
+    R_Q8_R_AVX2_BODY(Q6R_PAYLOAD, 63)
+#undef Q6R_PAYLOAD
+#else
+    ggml_vec_dot_q6_R_q8_R_generic(n, s, bs, vx, bx, vy, by, nrc);
+    return;
+#endif
+    *s = sumf;
+}

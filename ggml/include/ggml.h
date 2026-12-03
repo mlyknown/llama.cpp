@@ -264,7 +264,8 @@ extern "C" {
         GGML_TYPE_Q4_R    = 45, // RungQ structured window quantization, 4-bit payloads
         GGML_TYPE_Q5_R    = 46, // RungQ structured window quantization, 5-bit payloads
         GGML_TYPE_Q6_R    = 47, // RungQ structured window quantization, 6-bit payloads
-        GGML_TYPE_COUNT   = 48,
+        GGML_TYPE_Q8_R     = 48, // R-family activation block: 128 values, fp16 scale + block sum
+        GGML_TYPE_COUNT   = 49,
     };
 
     // [TAG_GGML_PREC]
