@@ -1649,6 +1649,7 @@ size_t quantize_q4_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+
 // ====================== 5-bit (de)-quantization
 
 void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_RESTRICT y, int64_t k) {
@@ -5420,6 +5421,480 @@ void quantize_row_iq2_s_ref(const float * GGML_RESTRICT x, block_iq2_s * GGML_RE
     quantize_iq2_s(x, y, 1, k, NULL);
 }
 
+
+// ====================== Qx_R: RungQ structured window quantization ======================
+
+// E5M3 grid: byte = E*8 + M, value = 2^(E-15) * (1 + M/8), range [2^-15, 122880], no subnormals
+static float q_R_e5m3_table[256];
+
+static void q_R_init_e5m3_table(void) {
+    static bool initialized = false;
+    if (initialized) return;
+    for (int e = 0; e < 32; e++) {
+        for (int m = 0; m < 8; m++) {
+            q_R_e5m3_table[e * 8 + m] = (float)ldexp(1.0 + m / 8.0, e - 15);
+        }
+    }
+    initialized = true;
+}
+
+// nearest grid point, ties to the even mantissa
+static int q_R_e5m3_encode_rne(double v) {
+    int best = 0;
+    double best_err = INFINITY;
+    for (int i = 0; i < 256; i++) {
+        double err = fabs((double)q_R_e5m3_table[i] - v);
+        if (err < best_err || (err == best_err && (i & 1) == 0)) {
+            best_err = err;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// smallest grid point >= v
+static int q_R_e5m3_encode_ceil(double v) {
+    for (int i = 0; i < 256; i++) {
+        if ((double)q_R_e5m3_table[i] >= v) return i;
+    }
+    return 255;
+}
+
+// round to nearest, ties to even
+static inline double q_R_round_half_even(double v) {
+    const double fl = floor(v);
+    if (v - fl == 0.5) {
+        const long long k = (long long)fl;
+        return (k % 2 == 0) ? fl : fl + 1.0;
+    }
+    return round(v);
+}
+
+// window search for one block at scale d
+// returns the block weighted SSE in the original (pre-division) domain, fills the winning window code per subblock
+// qw: optional per-value importance weights in the original domain (K-style, may be NULL)
+static double q_R_eval_block(const float * GGML_RESTRICT xb, double d, int U, const float * GGML_RESTRICT qw, uint8_t * codes) {
+    double sse_blk = 0.0;
+
+    for (int is = 0; is < QK_R/8; is++) {
+        double sub[8];
+        double gmax = -DBL_MAX, gmin = DBL_MAX;
+        for (int j = 0; j < 8; j++) {
+            sub[j] = (double)xb[is*8 + j] / d;
+            if (sub[j] > gmax) gmax = sub[j];
+            if (sub[j] < gmin) gmin = sub[j];
+        }
+        const double mid = 0.5 * (gmax + gmin);
+
+        double width[16], dist[16];
+        bool usable[16];
+        for (int code = 0; code < 16; code++) {
+            const double hi =  (double)U * kR4pw[code];
+            const double lo = -(double)U * kR4nw[code];
+            width[code] = (double)(kR4pw[code] + kR4nw[code]);
+            const double tol = 0.5 * width[code];
+            usable[code] = gmax <= hi + tol && gmin >= lo - tol;
+            dist[code] = fabs(0.5 * (hi + lo) - mid);
+        }
+        int order[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        for (int r = 1; r < 16; r++) {
+            const int c = order[r];
+            int p = r - 1;
+            while (p >= 0) {
+                const int pc = order[p];
+                const bool better =
+                    (usable[c] && !usable[pc]) ||
+                    (usable[c] == usable[pc] &&
+                     (width[c] < width[pc] ||
+                      (width[c] == width[pc] && dist[c] < dist[pc])));
+                if (!better) break;
+                order[p+1] = order[p];
+                p--;
+            }
+            order[p+1] = c;
+        }
+
+        // the rank order only decides ties: every code is evaluated and a strict
+        // comparison keeps the first one seen, so a wider/centered window wins ties
+        int best_code = order[0];
+        double best_sse = INFINITY;
+        for (int r = 0; r < 16; r++) {
+            const int code = order[r];
+            const double lo = -(double)U * kR4nw[code];
+            const double step = (double)(kR4pw[code] + kR4nw[code]);
+            double sse = 0.0;
+            for (int j = 0; j < 8; j++) {
+                double u = q_R_round_half_even((sub[j] - lo) / step);
+                if (u < 0.0) u = 0.0;
+                if (u > U) u = U;
+                const double e = sub[j] - (lo + u * step);
+                sse += qw ? qw[is*8 + j] * e * e : e * e;
+            }
+            if (sse < best_sse) {
+                best_sse = sse; best_code = code;
+            }
+        }
+
+        codes[is] = (uint8_t)best_code;
+        sse_blk += best_sse;
+    }
+
+    return sse_blk * d * d;
+}
+
+// encode one block: E5M3 code-window scale search + full window search per candidate
+// fills the E5M3 scale byte, the 8-byte window field and the integer payloads in [0, U]
+// quant_weights: optional per-value importance weights (K-style imatrix, may be NULL)
+static void q_R_quantize_block(const float * GGML_RESTRICT xb, int U, double sigma2_win,
+                               const float * GGML_RESTRICT quant_weights,
+                               uint8_t * scale_out, uint8_t * window_out, int * q) {
+    q_R_init_e5m3_table();
+
+    double amax = 0.0;
+    for (int j = 0; j < QK_R; j++) {
+        const double ax = fabs((double)xb[j]);
+        if (ax > amax) amax = ax;
+    }
+
+    // per-value weights: with an imatrix, K-style (Q4_K convention) w_j = imatrix_j * sqrt(sigma2 + x_j^2),
+    // sigma2 = 2 * mean(x^2) over the 256-value window (caller supplies).
+    // Without an imatrix the objective is plain SSE for coarse widths (U <= 15) and
+    // the K-style av + |x| shape for fine widths, where the dense payload grid favors the
+    // big-value bias (validated on Llama, Qwen and gemma).
+    float wbuf[QK_R];
+    const float * qw = NULL;
+    {
+        if (quant_weights) {
+            const float sigma2 = (float) sigma2_win;
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = quant_weights[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            }
+            qw = wbuf;
+        } else if (U > 15) {
+            const float av = sqrtf((float) sigma2_win);
+            for (int j = 0; j < QK_R; j++) {
+                wbuf[j] = av + fabsf(xb[j]);
+            }
+            qw = wbuf;
+        }
+    }
+
+    // scale search over the E5M3 code window [c0-4, c0+8]; the top edge lands on
+    // amax/(4U), the smallest scale where the widest (pw=4) window covers amax
+    const int c0 = q_R_e5m3_encode_rne(amax / (8.0 * U));
+    const int lo = c0 > 4 ? c0 - 4 : 0;
+    const int hi = c0 + 8 < 0xFE ? c0 + 8 : 0xFE;
+
+    uint8_t best_codes[16];
+    uint8_t best_b = (uint8_t) lo;
+    double best_sse = INFINITY;
+    for (int c = lo; c <= hi; c++) {
+        uint8_t codes[16];
+        const double sse = q_R_eval_block(xb, (double)q_R_e5m3_table[c], U, qw, codes);
+        if (sse < best_sse) {
+            best_sse = sse;
+            best_b = (uint8_t) c;
+            memcpy(best_codes, codes, sizeof(best_codes));
+        }
+    }
+
+    *scale_out = best_b;
+    memset(window_out, 0, QK_R/16);
+    const double d = (double)q_R_e5m3_table[best_b];
+    for (int is = 0; is < QK_R/8; is++) {
+        const int code = best_codes[is];
+        if (is % 2 == 0) window_out[is / 2] |= (uint8_t)(code & 0xF);
+        else             window_out[is / 2] |= (uint8_t)((code & 0xF) << 4);
+        const double lo2 = -(double)U * kR4nw[code];
+        const double step = (double)(kR4pw[code] + kR4nw[code]);
+        for (int j = 0; j < 8; j++) {
+            const double sub = (double)xb[is*8 + j] / d;
+            double u = q_R_round_half_even((sub - lo2) / step);
+            if (u < 0.0) u = 0.0;
+            if (u > U) u = U;
+            q[is*8 + j] = (int)u;
+        }
+    }
+}
+
+static void quantize_row_q3_R_impl(const float * GGML_RESTRICT x, block_q3_R * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_R == 0);
+    const int64_t nb = n_per_row / QK_R;
+    int64_t sigma2_win_id = -1;
+    double sigma2_win = 0.0;
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const int64_t win = (ib * QK_R) / 256;
+        if (win != sigma2_win_id) {
+            sigma2_win_id = win;
+            const int64_t i0 = win * 256;
+            const int64_t m = n_per_row - i0 < 256 ? n_per_row - i0 : 256;
+            double sx2 = 0.0;
+            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
+            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
+        }
+        int q[QK_R];
+        q_R_quantize_block(x + ib * QK_R, 7, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        memset(y[ib].q2, 0, QK_R/4);
+        memset(y[ib].q1, 0, QK_R/8);
+        for (int i = 0; i < QK_R; i++) {
+            y[ib].q2[i/4] |= (uint8_t)((q[i] & 3) << (2 * (i % 4)));
+            y[ib].q1[i/8] |= (uint8_t)(((q[i] >> 2) & 1) << (i % 8));
+        }
+    }
+}
+
+void quantize_row_q3_R_ref(const float * GGML_RESTRICT x, block_q3_R * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q3_R_impl(x, y, k, NULL);
+}
+
+size_t quantize_q3_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    size_t row_size = ggml_row_size(GGML_TYPE_Q3_R, n_per_row);
+    if (!quant_weights) {
+        quantize_row_q3_R_ref(src, dst, (int64_t)nrow*n_per_row);
+    }
+    else {
+        char * qrow = (char *)dst;
+        for (int64_t row = 0; row < nrow; ++row) {
+            quantize_row_q3_R_impl(src, (block_q3_R *)qrow, n_per_row, quant_weights);
+            src += n_per_row;
+            qrow += row_size;
+        }
+    }
+    return nrow * row_size;
+}
+
+static void quantize_row_q4_R_impl(const float * GGML_RESTRICT x, block_q4_R * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_R == 0);
+    const int64_t nb = n_per_row / QK_R;
+    int64_t sigma2_win_id = -1;
+    double sigma2_win = 0.0;
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const int64_t win = (ib * QK_R) / 256;
+        if (win != sigma2_win_id) {
+            sigma2_win_id = win;
+            const int64_t i0 = win * 256;
+            const int64_t m = n_per_row - i0 < 256 ? n_per_row - i0 : 256;
+            double sx2 = 0.0;
+            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
+            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
+        }
+        int q[QK_R];
+        q_R_quantize_block(x + ib * QK_R, 15, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        memset(y[ib].qs, 0, QK_R/2);
+        for (int i = 0; i < QK_R; i++) {
+            y[ib].qs[i/2] |= (uint8_t)((q[i] & 0xF) << (4 * (i % 2)));
+        }
+    }
+}
+
+void quantize_row_q4_R_ref(const float * GGML_RESTRICT x, block_q4_R * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q4_R_impl(x, y, k, NULL);
+}
+
+size_t quantize_q4_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    size_t row_size = ggml_row_size(GGML_TYPE_Q4_R, n_per_row);
+    if (!quant_weights) {
+        quantize_row_q4_R_ref(src, dst, (int64_t)nrow*n_per_row);
+    }
+    else {
+        char * qrow = (char *)dst;
+        for (int64_t row = 0; row < nrow; ++row) {
+            quantize_row_q4_R_impl(src, (block_q4_R *)qrow, n_per_row, quant_weights);
+            src += n_per_row;
+            qrow += row_size;
+        }
+    }
+    return nrow * row_size;
+}
+
+static void quantize_row_q5_R_impl(const float * GGML_RESTRICT x, block_q5_R * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_R == 0);
+    const int64_t nb = n_per_row / QK_R;
+    int64_t sigma2_win_id = -1;
+    double sigma2_win = 0.0;
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const int64_t win = (ib * QK_R) / 256;
+        if (win != sigma2_win_id) {
+            sigma2_win_id = win;
+            const int64_t i0 = win * 256;
+            const int64_t m = n_per_row - i0 < 256 ? n_per_row - i0 : 256;
+            double sx2 = 0.0;
+            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
+            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
+        }
+        int q[QK_R];
+        q_R_quantize_block(x + ib * QK_R, 31, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        memset(y[ib].qs, 0, QK_R/2);
+        memset(y[ib].qh, 0, QK_R/8);
+        for (int i = 0; i < QK_R; i++) {
+            y[ib].qs[i/2] |= (uint8_t)((q[i] & 0xF) << (4 * (i % 2)));
+            y[ib].qh[i/8] |= (uint8_t)(((q[i] >> 4) & 1) << (i % 8));
+        }
+    }
+}
+
+void quantize_row_q5_R_ref(const float * GGML_RESTRICT x, block_q5_R * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q5_R_impl(x, y, k, NULL);
+}
+
+size_t quantize_q5_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    size_t row_size = ggml_row_size(GGML_TYPE_Q5_R, n_per_row);
+    if (!quant_weights) {
+        quantize_row_q5_R_ref(src, dst, (int64_t)nrow*n_per_row);
+    }
+    else {
+        char * qrow = (char *)dst;
+        for (int64_t row = 0; row < nrow; ++row) {
+            quantize_row_q5_R_impl(src, (block_q5_R *)qrow, n_per_row, quant_weights);
+            src += n_per_row;
+            qrow += row_size;
+        }
+    }
+    return nrow * row_size;
+}
+
+static void quantize_row_q6_R_impl(const float * GGML_RESTRICT x, block_q6_R * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_R == 0);
+    const int64_t nb = n_per_row / QK_R;
+    int64_t sigma2_win_id = -1;
+    double sigma2_win = 0.0;
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const int64_t win = (ib * QK_R) / 256;
+        if (win != sigma2_win_id) {
+            sigma2_win_id = win;
+            const int64_t i0 = win * 256;
+            const int64_t m = n_per_row - i0 < 256 ? n_per_row - i0 : 256;
+            double sx2 = 0.0;
+            for (int64_t i = 0; i < m; i++) sx2 += (double)x[i0 + i] * x[i0 + i];
+            sigma2_win = m > 0 ? 2.0 * sx2 / (double) m : 0.0;
+        }
+        int q[QK_R];
+        q_R_quantize_block(x + ib * QK_R, 63, sigma2_win, quant_weights ? quant_weights + ib * QK_R : NULL, &y[ib].scale, y[ib].window, q);
+        memset(y[ib].qs, 0, QK_R/2);
+        memset(y[ib].qh, 0, QK_R/4);
+        for (int i = 0; i < QK_R; i++) {
+            y[ib].qs[i/2] |= (uint8_t)((q[i] & 0xF) << (4 * (i % 2)));
+            y[ib].qh[i/4] |= (uint8_t)(((q[i] >> 4) & 3) << (2 * (i % 4)));
+        }
+    }
+}
+
+void quantize_row_q6_R_ref(const float * GGML_RESTRICT x, block_q6_R * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q6_R_impl(x, y, k, NULL);
+}
+
+size_t quantize_q6_R(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    size_t row_size = ggml_row_size(GGML_TYPE_Q6_R, n_per_row);
+    if (!quant_weights) {
+        quantize_row_q6_R_ref(src, dst, (int64_t)nrow*n_per_row);
+    }
+    else {
+        char * qrow = (char *)dst;
+        for (int64_t row = 0; row < nrow; ++row) {
+            quantize_row_q6_R_impl(src, (block_q6_R *)qrow, n_per_row, quant_weights);
+            src += n_per_row;
+            qrow += row_size;
+        }
+    }
+    return nrow * row_size;
+}
+
+
+static inline int q_R_window_code(const uint8_t * window, int is) {
+    return (is % 2 == 0) ? (window[is / 2] & 0xF) : (window[is / 2] >> 4);
+}
+
+void dequantize_row_q3_R(const block_q3_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_R == 0);
+    const int64_t nb = k / QK_R;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const block_q3_R * b = &x[ib];
+        const float d = q4_R_scale_decode(b->scale);
+
+        for (int is = 0; is < QK_R/8; is++) {
+            const int code = q_R_window_code(b->window, is);
+            const float step = (float)(kR4pw[code] + kR4nw[code]);
+            const float off  = 7.0f * kR4nw[code];
+
+            for (int j = 0; j < 8; j++) {
+                const int idx = is * 8 + j;
+                int q = (b->q2[idx/4] >> (2 * (idx % 4))) & 3;
+                q |= ((b->q1[idx/8] >> (idx % 8)) & 1) << 2;
+                y[ib * QK_R + idx] = (q * step - off) * d;
+            }
+        }
+    }
+}
+
+void dequantize_row_q4_R(const block_q4_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_R == 0);
+    const int64_t nb = k / QK_R;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const block_q4_R * b = &x[ib];
+        const float d = q4_R_scale_decode(b->scale);
+
+        for (int is = 0; is < QK_R/8; is++) {
+            const int code = q_R_window_code(b->window, is);
+            const float step = (float)(kR4pw[code] + kR4nw[code]);
+            const float off  = 15.0f * kR4nw[code];
+
+            for (int j = 0; j < 8; j++) {
+                const int idx = is * 8 + j;
+                const int q = (b->qs[idx / 2] >> (4 * (idx % 2))) & 0xF;
+                y[ib * QK_R + idx] = (q * step - off) * d;
+            }
+        }
+    }
+}
+
+void dequantize_row_q5_R(const block_q5_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_R == 0);
+    const int64_t nb = k / QK_R;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const block_q5_R * b = &x[ib];
+        const float d = q4_R_scale_decode(b->scale);
+
+        for (int is = 0; is < QK_R/8; is++) {
+            const int code = q_R_window_code(b->window, is);
+            const float step = (float)(kR4pw[code] + kR4nw[code]);
+            const float off  = 31.0f * kR4nw[code];
+
+            for (int j = 0; j < 8; j++) {
+                const int idx = is * 8 + j;
+                int q = (b->qs[idx / 2] >> (4 * (idx % 2))) & 0xF;
+                q |= ((b->qh[idx / 8] >> (idx % 8)) & 1) << 4;
+                y[ib * QK_R + idx] = (q * step - off) * d;
+            }
+        }
+    }
+}
+
+void dequantize_row_q6_R(const block_q6_R * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_R == 0);
+    const int64_t nb = k / QK_R;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const block_q6_R * b = &x[ib];
+        const float d = q4_R_scale_decode(b->scale);
+
+        for (int is = 0; is < QK_R/8; is++) {
+            const int code = q_R_window_code(b->window, is);
+            const float step = (float)(kR4pw[code] + kR4nw[code]);
+            const float off  = 63.0f * kR4nw[code];
+
+            for (int j = 0; j < 8; j++) {
+                const int idx = is * 8 + j;
+                int q = (b->qs[idx / 2] >> (4 * (idx % 2))) & 0xF;
+                q |= ((b->qh[idx/4] >> (2 * (idx % 4))) & 3) << 4;
+                y[ib * QK_R + idx] = (q * step - off) * d;
+            }
+        }
+    }
+}
+
 // =============================== data validation
 
 static bool validate_float(float f, size_t i) {
@@ -5532,6 +6007,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     fprintf(stderr, "%s: found %d infinities in row of %zu BF16 values\n", __func__, infs, nb);
                     return false;
                 }
+            } break;
+        case GGML_TYPE_Q3_R:
+        case GGML_TYPE_Q4_R:
+        case GGML_TYPE_Q5_R:
+        case GGML_TYPE_Q6_R:
+            {
+                // all fields are bit-field codes, any bit pattern is valid
+                GGML_UNUSED(data);
+                GGML_UNUSED(nb);
             } break;
         case GGML_TYPE_F16:
             {

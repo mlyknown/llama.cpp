@@ -375,6 +375,50 @@ typedef struct {
 } block_q8_K;
 static_assert(sizeof(block_q8_K) == sizeof(float) + QK_K + QK_K/16*sizeof(int16_t), "wrong q8_K block size/padding");
 
+// Qx_R: RungQ structured window quantization family
+// 128 values per block, 16 subblocks of 8 values
+// Per block: E5M3 scale (1 byte), per subblock: 4-bit window index
+// Per value: P-bit payload u in [0, U], U = 2^P - 1, P in {3..6}
+// Decode: x = ((u * (pw + nw)) - U * nw) * scale
+// where (pw, nw) come from the R4 window table indexed by the window code
+// Q3_R: 3.5625 bpw, Q4_R: 4.5625 bpw, Q5_R: 5.5625 bpw, Q6_R: 6.5625 bpw
+#define QK_R 128
+
+// 4-bit payloads
+typedef struct {
+    uint8_t scale;                 // E5M3 block scale
+    uint8_t window[QK_R/16];       // 16 x 4-bit window indices (8 bytes)
+    uint8_t qs[QK_R/2];            // 4-bit payloads (64 bytes)
+} block_q4_R;
+static_assert(sizeof(block_q4_R) == 1 + QK_R/16 + QK_R/2, "wrong q4_R block size/padding");
+
+// 3-bit payloads: 2-bit plane + 1-bit plane
+typedef struct {
+    uint8_t scale;                 // E5M3 block scale
+    uint8_t window[QK_R/16];       // 16 x 4-bit window indices (8 bytes)
+    uint8_t q2[QK_R/4];            // 2 bits per value, 4 values per byte (32 bytes)
+    uint8_t q1[QK_R/8];            // 1 bit per value (16 bytes)
+} block_q3_R;
+static_assert(sizeof(block_q3_R) == 1 + QK_R/16 + QK_R/4 + QK_R/8, "wrong q3_R block size/padding");
+
+// 5-bit payloads: 4-bit payload + 5th bit plane
+typedef struct {
+    uint8_t scale;                 // E5M3 block scale
+    uint8_t window[QK_R/16];       // 16 x 4-bit window indices (8 bytes)
+    uint8_t qs[QK_R/2];            // 4-bit low payloads (64 bytes)
+    uint8_t qh[QK_R/8];            // 5th bit per value (16 bytes)
+} block_q5_R;
+static_assert(sizeof(block_q5_R) == 1 + QK_R/16 + QK_R/2 + QK_R/8, "wrong q5_R block size/padding");
+
+// 6-bit payloads: 4-bit payload + 2-bit plane
+typedef struct {
+    uint8_t scale;                 // E5M3 block scale
+    uint8_t window[QK_R/16];       // 16 x 4-bit window indices (8 bytes)
+    uint8_t qs[QK_R/2];            // 4-bit low payloads (64 bytes)
+    uint8_t qh[QK_R/4];            // 2 bits per value, 4 values per byte (32 bytes)
+} block_q6_R;
+static_assert(sizeof(block_q6_R) == 1 + QK_R/16 + QK_R/2 + QK_R/4, "wrong q6_R block size/padding");
+
 // (Almost) "true" 2-bit quantization.
 // Due to the need to use blocks as per ggml design, it ends up using
 // 2.0625 bpw because of the 16-bit scale for each block of 256.
@@ -1646,6 +1690,22 @@ GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0x0101010101ffff01, 0x0101010101ff01ff, 0x0101010101ff0101, 0x0101010101000000,
     0x010101010101ffff, 0x010101010101ff01, 0x01010101010101ff, 0x0101010101010101,
 GGML_TABLE_END()
+// Qx_R window table: code k -> (kR4pw[k], kR4nw[k]), subblock range [-U*nw, U*pw], step pw+nw
+GGML_TABLE_BEGIN(uint8_t, kR4pw, 16)
+    1, 1, 2, 2, 1, 3, 2, 3, 1, 4, 2, 4, 3, 3, 4, 4,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(uint8_t, kR4nw, 16)
+    1, 2, 1, 2, 3, 1, 3, 2, 4, 1, 4, 2, 3, 4, 3, 4,
+GGML_TABLE_END()
+
+// Q4_R block scale, unsigned E5M3: byte = E*8 + M, value = 2^(E-15) * (1 + M/8), no subnormals
+static inline float q4_R_scale_decode(uint8_t s) {
+    union { uint32_t u; float f; } v;
+    v.u = (((uint32_t)(s >> 3) + 112) << 23) | ((uint32_t)(s & 7) << 20);
+    return v.f;
+}
+
 #else
 GGML_TABLE_BEGIN(uint32_t, iq1s_grid_gpu, NGRID_IQ1S)
     0x00000000, 0x00000002, 0x00000101, 0x00000200, 0x00000202, 0x00010001, 0x00010101, 0x00020000,
