@@ -1,6 +1,102 @@
 #include "common.cuh"
 #include "convert.cuh"
 
+
+// ============================ R-family structured window quants
+
+static __device__ __forceinline__ float q_R_scale_decode_cuda(const uint8_t s) {
+    // unsigned E5M3: byte = E*8 + M, value = 2^(E-15) * (1 + M/8), no subnormals
+    return __int_as_float((((uint32_t)(s >> 3) + 112) << 23) | (((uint32_t)(s & 7)) << 20));
+}
+
+// device-local mirror of the host kR4pw/kR4nw window tables (ggml-common.h host-only section)
+static const __device__ uint8_t kR4pw_cuda[16] = {1, 1, 2, 2, 1, 3, 2, 3, 1, 4, 2, 4, 3, 3, 4, 4};
+static const __device__ uint8_t kR4nw_cuda[16] = {1, 2, 1, 2, 3, 1, 3, 2, 4, 1, 4, 2, 3, 4, 3, 4};
+
+static __device__ __forceinline__ void q_R_window_params_cuda(const uint8_t * window, const int s, int & step, int & off, const int qmax) {
+    const int code = (s % 2 == 0) ? (window[s/2] & 0xF) : (window[s/2] >> 4);
+    step = kR4pw_cuda[code] + kR4nw_cuda[code];
+    off  = qmax * kR4nw_cuda[code];
+}
+
+static __device__ __forceinline__ void dequantize_q3_R(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q3_R * x = (const block_q3_R *) vx;
+    const float d = q_R_scale_decode_cuda(x[ib].scale);
+    {
+        const int s = iqs >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 7);
+        const int lo = (x[ib].q2[iqs/4] >> (2*(iqs%4))) & 3;
+        const int hi = (x[ib].q1[iqs/8] >> (iqs%8)) & 1;
+        v.x = ((lo | (hi << 2)) * step - off) * d;
+    }
+    {
+        const int idx = iqs + 64;
+        const int s = idx >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 7);
+        const int lo = (x[ib].q2[idx/4] >> (2*(idx%4))) & 3;
+        const int hi = (x[ib].q1[idx/8] >> (idx%8)) & 1;
+        v.y = ((lo | (hi << 2)) * step - off) * d;
+    }
+}
+
+static __device__ __forceinline__ void dequantize_q4_R(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q4_R * x = (const block_q4_R *) vx;
+    const float d = q_R_scale_decode_cuda(x[ib].scale);
+    {
+        const int s = iqs >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 15);
+        const int q = (x[ib].qs[iqs/2] >> (4*(iqs%2))) & 0xF;
+        v.x = (q * step - off) * d;
+    }
+    {
+        const int idx = iqs + 64;
+        const int s = idx >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 15);
+        const int q = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+        v.y = (q * step - off) * d;
+    }
+}
+
+static __device__ __forceinline__ void dequantize_q5_R(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q5_R * x = (const block_q5_R *) vx;
+    const float d = q_R_scale_decode_cuda(x[ib].scale);
+    {
+        const int s = iqs >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 31);
+        const int lo = (x[ib].qs[iqs/2] >> (4*(iqs%2))) & 0xF;
+        const int hi = (x[ib].qh[iqs/8] >> (iqs%8)) & 1;
+        v.x = ((lo | (hi << 4)) * step - off) * d;
+    }
+    {
+        const int idx = iqs + 64;
+        const int s = idx >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 31);
+        const int lo = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+        const int hi = (x[ib].qh[idx/8] >> (idx%8)) & 1;
+        v.y = ((lo | (hi << 4)) * step - off) * d;
+    }
+}
+
+static __device__ __forceinline__ void dequantize_q6_R(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_q6_R * x = (const block_q6_R *) vx;
+    const float d = q_R_scale_decode_cuda(x[ib].scale);
+    {
+        const int s = iqs >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 63);
+        const int lo = (x[ib].qs[iqs/2] >> (4*(iqs%2))) & 0xF;
+        const int hi = (x[ib].qh[iqs/4] >> (2*(iqs%4))) & 3;
+        v.x = ((lo | (hi << 4)) * step - off) * d;
+    }
+    {
+        const int idx = iqs + 64;
+        const int s = idx >> 3;
+        int step, off; q_R_window_params_cuda(x[ib].window, s, step, off, 63);
+        const int lo = (x[ib].qs[idx/2] >> (4*(idx%2))) & 0xF;
+        const int hi = (x[ib].qh[idx/4] >> (2*(idx%4))) & 3;
+        v.y = ((lo | (hi << 4)) * step - off) * d;
+    }
+}
+
 static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q1_0 * x = (const block_q1_0 *) vx;
 

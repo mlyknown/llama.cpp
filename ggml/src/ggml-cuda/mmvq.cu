@@ -328,6 +328,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
     }
+    // R-family structured window quants have no MMVQ kernel, they use the generic cuBLAS path
+    switch (type) {
+        case GGML_TYPE_Q3_R:
+        case GGML_TYPE_Q4_R:
+        case GGML_TYPE_Q5_R:
+        case GGML_TYPE_Q6_R:
+            return false;
+        default:
+            break;
+    }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
