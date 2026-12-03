@@ -61,6 +61,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q6_K:      name = LLAMA_FTYPE_PREFIX "Q6_K"; break;
         case LLAMA_FTYPE_MOSTLY_Q3_R:     name = LLAMA_FTYPE_PREFIX "Q3_R - 3.5625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_R:     name = LLAMA_FTYPE_PREFIX "Q4_R - 4.5625 bpw"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_R16:   name = LLAMA_FTYPE_PREFIX "Q4_R16 - 4.625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_R:     name = LLAMA_FTYPE_PREFIX "Q5_R - 5.5625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_Q6_R:     name = LLAMA_FTYPE_PREFIX "Q6_R - 6.5625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_TQ1_0:     name = LLAMA_FTYPE_PREFIX "TQ1_0 - 1.69 bpw ternary"; break;

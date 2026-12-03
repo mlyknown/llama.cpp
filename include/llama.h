@@ -160,6 +160,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q4_R          = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q4_R16        = 100, // Q4_R with fp16 scale, experimental
         LLAMA_FTYPE_MOSTLY_Q3_R          = 44, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_R          = 45, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_R          = 46, // except 1d tensors

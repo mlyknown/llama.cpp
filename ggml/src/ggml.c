@@ -846,6 +846,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q8_R,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q8_R_ref,
     },
+    [GGML_TYPE_Q4_R16] = {
+        .type_name                = "q4_R16",
+        .blck_size                = QK_R,
+        .type_size                = sizeof(block_q4_R16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q4_R16,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_R16_ref,
+    },
     [GGML_TYPE_Q6_RT] = {
         .type_name                = "q6_RT",
         .blck_size                = QK_R,
@@ -8367,6 +8375,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_R:    result = quantize_q3_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_R:    result = quantize_q4_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q4_R16: result = quantize_q4_R16  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_R:    result = quantize_q5_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q6_R:    result = quantize_q6_R   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_RT: result = quantize_q3_RT(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

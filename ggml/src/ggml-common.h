@@ -352,6 +352,15 @@ typedef struct {
 } block_q4_R;
 static_assert(sizeof(block_q4_R) == 1 + QK_R/16 + QK_R/2, "wrong q4_R block size/padding");
 
+// Q4_R with an fp16 scale instead of the E5M3 byte: +1 byte per block (+0.0625 bpv),
+// trades 12.5% E5M3 scale steps for the fp16 grid
+typedef struct {
+    ggml_half d;                  // fp16 block scale
+    uint8_t window[QK_R/16];       // 16 x 4-bit window indices (8 bytes)
+    uint8_t qs[QK_R/2];            // 4-bit payloads (64 bytes)
+} block_q4_R16;
+static_assert(sizeof(block_q4_R16) == 2 + QK_R/16 + QK_R/2, "wrong q4_R16 block size/padding");
+
 // 3-bit payloads: 2-bit plane + 1-bit plane
 typedef struct {
     uint8_t scale;                 // E5M3 block scale

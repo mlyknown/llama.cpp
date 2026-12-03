@@ -446,6 +446,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_COUNT, // not a weight type
         .nrows                    = 1,
     },
+    [GGML_TYPE_Q4_R16] = {
+        .from_float               = NULL, // experimental fp16-scale R; F16 fake-quant path only
+        .vec_dot                  = NULL,
+        .vec_dot_type             = GGML_TYPE_COUNT,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_IQ4_XS] = {
         .from_float               = quantize_row_iq4_xs,
         .vec_dot                  = ggml_vec_dot_iq4_xs_q8_K,

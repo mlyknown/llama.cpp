@@ -70,6 +70,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q6_K",     LLAMA_FTYPE_MOSTLY_Q6_K,     " 6.14G, +0.0217 ppl @ Llama-3-8B",  },
     { "Q3_R",     LLAMA_FTYPE_MOSTLY_Q3_R,     " 3.5625 bpw quantization",          },
     { "Q4_R",     LLAMA_FTYPE_MOSTLY_Q4_R,     " 4.5625 bpw quantization",          },
+    { "Q4_R16",   LLAMA_FTYPE_MOSTLY_Q4_R16,   " 4.625 bpw quantization (fp16 scale, experimental)", },
     { "Q5_R",     LLAMA_FTYPE_MOSTLY_Q5_R,     " 5.5625 bpw quantization",          },
     { "Q6_R",     LLAMA_FTYPE_MOSTLY_Q6_R,     " 6.5625 bpw quantization",          },
     { "Q3_RT",    LLAMA_FTYPE_MOSTLY_Q3_RT,    " 3.5625 bpw, per-model window table", },

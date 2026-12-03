@@ -269,7 +269,8 @@ extern "C" {
         GGML_TYPE_Q5_RT    = 50,
         GGML_TYPE_Q6_RT    = 51,
         GGML_TYPE_Q8_R     = 52, // R-family activation block: 128 values, fp16 d + block sum
-        GGML_TYPE_COUNT   = 53,
+        GGML_TYPE_Q4_R16   = 53, // Q4_R with an fp16 scale byte pair (+0.0625 bpv, finer scale grid)
+        GGML_TYPE_COUNT   = 54,
     };
 
     // [TAG_GGML_PREC]
